@@ -3802,10 +3802,20 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
             : typeof (error as Partial<SendFailureError>)?.retryable === 'boolean'
               ? (error as SendFailureError).retryable
               : true;
+      if (await this.isTurnRedacted(turn)) {
+        // Taken back while the brain was failing: nothing to retry.
+        await this.releaseV2Claim(turn);
+        await appendDoLog(this.ctx.storage, `v2 cancelled ${turn.event.eventId}: the message was taken back`, failNow, this.env);
+        await this.removePendingTurn(turn.event.eventId);
+        return;
+      }
       if (retryable && attempts < MAX_POST_ATTEMPTS) {
-        // Step back while retrying: a slow or failing brain must not hold the room. Another agent may
-        // take the message meanwhile; the retry then waits, or yields once that agent answered.
-        if (turn.v2ClaimEventId && !turn.v2StreamEventId) await this.releaseV2Claim(turn, CLAIM_RETRY_REASON);
+        // A hidden claim steps back while retrying: a slow or failing brain must not hold the room, and
+        // another agent may take the message meanwhile. A visible 👀 stays: it went up because this agent
+        // was @mentioned or the room chose it, so nobody else takes the message, and taking it down to
+        // put it back seconds later shows people a 👀 that comes and goes.
+        const eyesShown = decision.direct || decision.routed === 'ask' || decision.routed === 'continuation';
+        if (turn.v2ClaimEventId && !turn.v2StreamEventId && !eyesShown) await this.releaseV2Claim(turn, CLAIM_RETRY_REASON);
         await this.updatePendingTurn({ ...turn, attempts, dueAtMs: failNow + 4_000 * 2 ** (attempts - 1), lastError: errMsg });
         await appendDoLog(this.ctx.storage, `v2 retry ${turn.event.eventId} attempt=${attempts}: ${errMsg}`, failNow, this.env);
         return;
