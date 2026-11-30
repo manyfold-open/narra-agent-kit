@@ -3,6 +3,16 @@ import { type RecallTurnResult } from './memory.js';
 import type { AgentSpec, AgentUpdateItem, InboundEvent, LangCode, RoomContext, RoomMemberInfo, TriageDecision, TriageModel } from './types.js';
 import { type WakeGateOptions } from './v2/gate.js';
 export declare function a2aContextKey(rpcUrl: string): string;
+/** When the room's current conversation with that agent started (epoch ms). */
+export declare function a2aContextStartedKey(rpcUrl: string): string;
+/**
+ * How long one room keeps one Manyfold conversation. A Codex conversation keeps the instructions
+ * (AGENTS.md) it started with and grows with every turn: on 2026-11-30 mfd-guide answered from a
+ * conversation started before its new rule was uploaded, and AI in 5's group conversation reached
+ * 594k input tokens. Each turn's envelope already carries the room's recent history, so a new
+ * conversation every few hours loses nothing the room needs.
+ */
+export declare const DEFAULT_A2A_CONTEXT_MAX_AGE_MS: number;
 /**
  * How long a v2 turn waits for its Manyfold brain. Codex brains take 13-50s (first token alone is
  * often 20-40s), so a shorter wait aborts answers that are nearly done and re-sends them: on
@@ -123,6 +133,8 @@ export interface NarraGatewayConfig<TEnv extends NarraGatewayEnv = NarraGatewayE
         reactionsToSelf?: string[];
         /** Start a fresh Manyfold conversation for every turn instead of one per room. */
         freshContext?: boolean;
+        /** How long a room keeps one Manyfold conversation (default DEFAULT_A2A_CONTEXT_MAX_AGE_MS). */
+        contextMaxAgeMs?: number;
         /**
          * Ask the Workers AI ask model whether a message is a real question or need: before claiming one
          * that fits this agent no better than another (low margin), and before a text reply to the agent's

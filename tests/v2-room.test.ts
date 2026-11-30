@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { a2aContextKey, type AgentSpec } from '../src/index.js';
+import { a2aContextKey, DEFAULT_A2A_CONTEXT_MAX_AGE_MS, type AgentSpec } from '../src/index.js';
 import { createRoomSim, type SimAgentDef, type SimRouter } from './v2-room-sim.js';
 
 // Room-level promises for the chat-native pipeline, checked with several agents in one room:
@@ -898,6 +898,29 @@ describe('room routing: one decision for the room', () => {
     const q = await sim.say(PIKA, '晚餐吃啥好？');
     await sim.run(40_000);
     expect(sim.answersTo(q)).toHaveLength(1);
+  });
+});
+
+// zack test, 2026-11-30: mfd-guide kept one Manyfold conversation for the room from 14:36 on, so
+// an AGENTS.md rule uploaded at 15:40 never reached it. Conversations now end after a few hours.
+describe('v2 room: a long-lived room gets a new conversation', () => {
+  it('asks in the same conversation for a while, then in a new one', async () => {
+    const sim = createRoomSim([food(), events()], HUMANS);
+    const foodAgent = sim.agent('FOOD');
+    const contexts = () =>
+      foodAgent.brainPrompts.map((p) => (JSON.parse(p) as { params: { message: { contextId?: string } } }).params.message.contextId);
+    const q1 = await sim.say(ZACK, '有好吃的火鍋嗎？');
+    await sim.run(180_000);
+    const q2 = await sim.say(ZACK, '晚餐吃啥好？');
+    await sim.run(180_000);
+    await sim.run(DEFAULT_A2A_CONTEXT_MAX_AGE_MS);
+    const q3 = await sim.say(ZACK, '宵夜吃什麼？');
+    await sim.run(180_000);
+    expect([q1, q2, q3].map((q) => sim.answersTo(q))).toEqual([['FOOD'], ['FOOD'], ['FOOD']]);
+    const sent = contexts();
+    expect(sent[0]).toBeUndefined();
+    expect(sent[1]).toMatch(/^ctx-/);
+    expect(sent.at(-1)).toBeUndefined();
   });
 });
 

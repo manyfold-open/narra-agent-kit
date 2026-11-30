@@ -3056,18 +3056,19 @@ describe('ask-aware group triage + elected fallback (NARRA_GROUP_TRIAGE=ask)', (
     expect(t.envelopes).toEqual([]);
   });
 
-  it('answers a Japanese message through A2A in Japanese instead of the zh/en templates', async () => {
+  // Same rule as v2 (2026-11-30, Manyfold Data DM): a language other than Chinese or English is
+  // answered in English, and kanji must not make it read as Chinese.
+  it('answers a Japanese message through A2A in English instead of the zh/en templates', async () => {
     const t = setup();
     await t.send('$ja_dm', '明日の夜、ロンドンで何か食べたいな', human, t.now(), 'dm');
     t.advance(2_000);
     await t.room.alarm();
     expect(t.fastCalls).toEqual([]);
     expect(t.envelopes).toHaveLength(1);
-    expect(t.envelopes[0]).toContain('reply_language');
+    expect(t.envelopes[0]).toContain('reply_language: en');
     expect(t.envelopes[0]).toContain('"ja"');
-    // The language lock must not say zh-Hant for Japanese (kanji made detectLang pick it).
-    expect(t.envelopes[0]).toMatch(/detected_lang: ja \(the language of current_message/);
-    expect(t.envelopes[0]).not.toMatch(/detected_lang: zh-Hant/);
+    expect(t.envelopes[0]).toMatch(/detected_lang: en \(current_message is in ja/);
+    expect(t.envelopes[0]).not.toMatch(/detected_lang: zh-H/);
   });
 
   it('answers a Japanese message with the Workers AI backup when A2A is down', async () => {
