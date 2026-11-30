@@ -1,8 +1,14 @@
-export function pipelineForRoom(env, roomId) {
+/** True when `NARRA_PIPELINE_DMS=on` puts 1:1 chats on the shadow/v2 pipeline regardless of the room list. */
+export function dmsOnPipeline(env, chatType) {
+    return chatType === 'dm' && (env?.NARRA_PIPELINE_DMS ?? '').trim().toLowerCase() === 'on';
+}
+export function pipelineForRoom(env, roomId, chatType) {
     const raw = (env?.NARRA_PIPELINE ?? '').trim().toLowerCase();
     const mode = raw === 'v2' || raw === 'shadow' ? raw : 'v1';
     if (mode === 'v1')
         return 'v1';
+    if (dmsOnPipeline(env, chatType))
+        return mode;
     const rooms = (env?.NARRA_PIPELINE_ROOMS ?? '')
         .split(',')
         .map((r) => r.trim())
