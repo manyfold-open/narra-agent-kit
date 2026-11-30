@@ -89,8 +89,8 @@ function sseStreamed(streamed: string, text: string): Response {
   );
 }
 
-function sse(text: string): Response {
-  const body = `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'status-update', status: { state: 'completed', message: { role: 'agent', parts: [{ kind: 'text', text }] } } } })}\n\n`;
+function sse(text: string, contextId?: string): Response {
+  const body = `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'status-update', ...(contextId ? { contextId } : {}), status: { state: 'completed', message: { role: 'agent', parts: [{ kind: 'text', text }] } } } })}\n\n`;
   return new Response(
     new ReadableStream({
       start(c) {
@@ -217,6 +217,8 @@ export function createRoomSim(defs: SimAgentDef[], humans: Array<{ id: string; n
     const brainCalls: string[] = [];
     const brainPrompts: string[] = [];
     const typingOn: number[] = [];
+    // Like a real A2A server, each brain knows only the conversations it started itself.
+    const issuedContexts = new Set<string>();
     const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith('/api/agent-runtime/matrix-credential')) {
@@ -257,9 +259,17 @@ export function createRoomSim(defs: SimAgentDef[], humans: Array<{ id: string; n
           brainWaiters.push({ at: nowMs + ('fail' in Object(reply) ? BRAIN_FAIL_AFTER_MS : BRAIN_LATENCY_MS), agent: self, resolve }),
         );
         self.waitingBrain = false;
+        const sentContext = (JSON.parse(prompt || '{}') as { params?: { message?: { contextId?: string } } }).params?.message?.contextId;
+        if (sentContext && !issuedContexts.has(sentContext)) {
+          return new Response(`data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', error: { code: -32001, message: 'task or context not found' } })}\n\n`, {
+            headers: { 'content-type': 'text/event-stream' },
+          });
+        }
         if (typeof reply !== 'string' && 'streamed' in reply) return sseStreamed(reply.streamed, reply.text);
         if (typeof reply !== 'string') return new Response('upstream timeout', { status: 504 });
-        return sse(reply);
+        const contextId = sentContext ?? `ctx-${short}-${issuedContexts.size + 1}`;
+        issuedContexts.add(contextId);
+        return sse(reply, contextId);
       }
       return new Response('not found', { status: 404 });
     };

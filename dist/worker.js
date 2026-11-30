@@ -1,4 +1,4 @@
-import { A2AError, BRAIN_CONTRACT, buildPromptEnvelope, normalizeA2AOutput, runManyfoldA2ATurnWithMeta, } from './adapters/manyfold-a2a.js';
+import { A2AError, BRAIN_CONTRACT, buildPromptEnvelope, isStaleContextError, normalizeA2AOutput, runManyfoldA2ATurnWithMeta, } from './adapters/manyfold-a2a.js';
 import { D1BroadcastStore, DEFAULT_ROOM_POSTING_RULES, InMemoryBroadcastStore, roomPostingBlock, ProactiveBroadcastScheduler, } from './broadcast.js';
 import { runSchemaStatements } from './d1.js';
 import { BurstCoalescer } from './debounce.js';
@@ -19,6 +19,28 @@ import { pipelineForRoom } from './v2/pipeline.js';
 import { continuousStreamText, newStreamContinuity, shouldFlushStream, streamableText } from './v2/stream.js';
 import { languageName, matchScript, replyLanguageFor } from './v2/language.js';
 import { scoreRelevance } from './v2/relevance.js';
+/**
+ * A2A conversation ids belong to one agent, so they are stored per RPC URL: switching the
+ * credential to another agent (or another deployment of it) starts a new conversation instead of
+ * sending an id the new agent has never seen. The pre-per-agent key is dropped on first save.
+ */
+const LEGACY_A2A_CONTEXT_KEY = 'a2aContextId';
+export function a2aContextKey(rpcUrl) {
+    return `a2aContextId:${rpcUrl}`;
+}
+async function loadA2AContextId(storage, rpcUrl) {
+    return storage.get(a2aContextKey(rpcUrl)).catch(() => undefined);
+}
+async function saveA2AContextId(storage, rpcUrl, stored, res) {
+    const key = a2aContextKey(rpcUrl);
+    if (res.contextId && (res.contextId !== stored || res.contextReset)) {
+        await storage.put(key, res.contextId).catch(() => undefined);
+    }
+    else if (res.contextReset) {
+        await storage.delete(key).catch(() => undefined);
+    }
+    await storage.delete(LEGACY_A2A_CONTEXT_KEY).catch(() => undefined);
+}
 const DEFAULT_NARRA_API_ENDPOINT = 'https://api.netmind.chat';
 const DEFAULT_MATRIX_HOMESERVER = 'https://matrix.netmind.chat';
 const ROOM_META_REFRESH_MS = 5 * 60_000;
@@ -2732,15 +2754,15 @@ export class BaseNarraRoomCoordinator {
                     detectedLang: lang,
                     shouldQuote: false,
                 };
-                const [cred, extraFields, storedContextId] = await Promise.all([
+                const [cred, extraFields] = await Promise.all([
                     Promise.resolve(cfg.resolveA2ACredential?.(this.env) ?? defaultResolveA2ACredential(this.env, spec)),
                     cfg.buildExtraEnvelopeFields
                         ? cfg.buildExtraEnvelopeFields(this.env, turn.event, triageLike, memories, context, { pipeline: 'v2' }).catch(() => undefined)
                         : Promise.resolve(undefined),
-                    cfg.v2?.freshContext ? Promise.resolve(undefined) : this.ctx.storage.get('a2aContextId').catch(() => undefined),
                 ]);
                 if (!cred || !cred.url || !cred.token)
                     throw new A2AError('No A2A credential available for Narra gateway.', false);
+                const storedContextId = cfg.v2?.freshContext ? undefined : await loadA2AContextId(this.ctx.storage, cred.url);
                 const envelope = buildPromptEnvelope({
                     event: turn.event,
                     context,
@@ -2785,9 +2807,8 @@ export class BaseNarraRoomCoordinator {
                 await stream.chain;
                 await this.v2Budget(spec).add('brain', this.nowMs());
                 raw = res.text;
-                if (!cfg.v2?.freshContext && res.contextId && res.contextId !== storedContextId) {
-                    await this.ctx.storage.put('a2aContextId', res.contextId).catch(() => undefined);
-                }
+                if (!cfg.v2?.freshContext)
+                    await saveA2AContextId(this.ctx.storage, cred.url, storedContextId, res);
             }
             finally {
                 clearInterval(typingTimer);
@@ -3373,7 +3394,7 @@ export class BaseNarraRoomCoordinator {
                                     })();
                                 }, thinkingDelayMs);
                             }
-                            const [cred, extraFields, expandedHistory, storedContextId] = await Promise.all([
+                            const [cred, extraFields, expandedHistory] = await Promise.all([
                                 preResolvedCred !== undefined
                                     ? Promise.resolve(preResolvedCred)
                                     : Promise.resolve(cfg.resolveA2ACredential?.(this.env) ??
@@ -3386,11 +3407,11 @@ export class BaseNarraRoomCoordinator {
                                 wantsSummary
                                     ? this.loadExpandedHistoryForSummary(nextTurn.event.roomId, context.recentHistory, effectiveSpec.matrixId, context.members, 40).catch(() => context.recentHistory)
                                     : Promise.resolve(context.recentHistory),
-                                this.ctx.storage.get('a2aContextId').catch(() => undefined),
                             ]);
                             if (!cred || !cred.url || !cred.token) {
                                 throw new A2AError('No A2A credential available for Narra gateway.', false);
                             }
+                            const storedContextId = await loadA2AContextId(this.ctx.storage, cred.url);
                             const envelopeFields = {
                                 ...(extraFields ?? {}),
                                 ...(decision.reason === 'group_fallback' ? { routing_note: GROUP_FALLBACK_NOTE } : {}),
@@ -3424,16 +3445,11 @@ export class BaseNarraRoomCoordinator {
                                     fetchImpl: cfg.fetchImpl,
                                 });
                                 rawAnswer = a2aRes.text;
-                                if (a2aRes.contextId && a2aRes.contextId !== storedContextId) {
-                                    await this.ctx.storage.put('a2aContextId', a2aRes.contextId).catch(() => undefined);
-                                }
+                                await saveA2AContextId(this.ctx.storage, cred.url, storedContextId, a2aRes);
                             }
                             catch (a2aErr) {
-                                if (storedContextId &&
-                                    a2aErr instanceof A2AError &&
-                                    !a2aErr.retryable &&
-                                    /(?:HTTP 40[04]|context)/i.test(a2aErr.message)) {
-                                    await this.ctx.storage.delete('a2aContextId').catch(() => undefined);
+                                if (storedContextId && isStaleContextError(a2aErr)) {
+                                    await this.ctx.storage.delete(a2aContextKey(cred.url)).catch(() => undefined);
                                 }
                                 // Resilience circuit-breaker: Manyfold A2A stays 100% primary; ONLY if Manyfold A2A
                                 // fails on a directly addressed turn when Workers AI is bound + enableA2AFailureReply is on,

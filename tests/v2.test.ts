@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   CLAIM_REACTION,
+  a2aContextKey,
   UsageBudget,
   asksSomething,
   chatBehaviourNote,
@@ -813,7 +814,7 @@ describe('v2 pipeline end to end', () => {
 
   it('can start every turn in a fresh conversation', async () => {
     const t = setup('ok', { v2: { freshContext: true } });
-    await t.storage.put('a2aContextId', 'ctx-room');
+    await t.storage.put(a2aContextKey('https://a2a.test/rpc'), 'ctx-room');
     await t.post([t.msg('$q', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
     await t.runAlarmsFor(10_000);
     expect(t.rawBodies[0]).not.toContain('ctx-room');
@@ -1103,5 +1104,87 @@ describe('v2 room routing (the room decides who answers an unaddressed message)'
     expect(t.sent.map((s) => s.type)).not.toContain('m.room.message');
     expect(t.redactions).toContain('$out_2');
     expect(await t.log()).toMatch(/v2 cancelled/);
+  });
+});
+
+// Found in the zack test live run (2026-11-30): the official agents moved to new Codex agents and
+// every room still held the old agent's A2A contextId, so each turn failed with
+// -32001 "task or context not found" three times and posted the "busy" fallback.
+describe('A2A conversation id after the agent behind the credential changes', () => {
+  const RPC = 'https://a2a.test/rpc';
+  const sseWith = (text: string, contextId: string) =>
+    new Response(
+      `data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', result: { kind: 'status-update', contextId, status: { state: 'completed', message: { role: 'agent', parts: [{ kind: 'text', text }] } } } })}\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } },
+    );
+  const staleError = () =>
+    new Response(`data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', error: { code: -32001, message: 'task or context not found' } })}\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  const contextSent = (raw: string | undefined) =>
+    (JSON.parse(raw ?? '{}') as { params?: { message?: { contextId?: string } } }).params?.message?.contextId;
+  const answers = (t: ReturnType<typeof setup>) =>
+    t.sent.filter((s) => s.type === 'm.room.message').map((s) => String(s.body.body));
+
+  it('a rejected contextId is dropped and the same turn is sent once as a new conversation', async () => {
+    let t!: ReturnType<typeof setup>;
+    t = setup(() => (contextSent(t.rawBodies.at(-1)) === 'ctx-old-agent' ? staleError() : sseWith('今天三則 AI 新聞。', 'ctx-new-agent')));
+    await t.storage.put(a2aContextKey(RPC), 'ctx-old-agent');
+    await t.post([t.msg('$q', '@AI in 5 今天有什麼新聞', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    expect(t.rawBodies.map(contextSent)).toEqual(['ctx-old-agent', undefined]);
+    expect(answers(t)).toEqual(['今天三則 AI 新聞。']);
+    expect(await t.storage.get(a2aContextKey(RPC))).toBe('ctx-new-agent');
+    // The fresh attempt is its own A2A message, not a replay the server could dedupe.
+    const ids = t.rawBodies.map((b) => (JSON.parse(b) as { params: { message: { messageId: string } } }).params.message.messageId);
+    expect(new Set(ids).size).toBe(2);
+  });
+
+  it('the next turn continues the new conversation', async () => {
+    let t!: ReturnType<typeof setup>;
+    t = setup(() => (contextSent(t.rawBodies.at(-1)) === 'ctx-old-agent' ? staleError() : sseWith('ok', 'ctx-new-agent')));
+    await t.storage.put(a2aContextKey(RPC), 'ctx-old-agent');
+    await t.post([t.msg('$q1', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    t.advance(60_000);
+    await t.post([t.msg('$q2', '@AI in 5 那第二則呢', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    expect(t.rawBodies.map(contextSent)).toEqual(['ctx-old-agent', undefined, 'ctx-new-agent']);
+  });
+
+  it('an id saved before per-agent storage is never sent, and is cleaned up', async () => {
+    const t = setup(() => sseWith('ok', 'ctx-new-agent'));
+    await t.storage.put('a2aContextId', 'ctx-old-agent');
+    await t.post([t.msg('$q', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    expect(contextSent(t.rawBodies[0])).toBeUndefined();
+    expect(await t.storage.get('a2aContextId')).toBeUndefined();
+    expect(await t.storage.get(a2aContextKey(RPC))).toBe('ctx-new-agent');
+  });
+
+  it('a conversation with one agent is not sent to a different agent', async () => {
+    const t = setup(() => sseWith('ok', 'ctx-b'), {
+      resolveA2ACredential: async () => ({ url: RPC, token: 'tok' }),
+    });
+    await t.storage.put(a2aContextKey('https://a2a.test/other-agent/rpc'), 'ctx-a');
+    await t.post([t.msg('$q', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    expect(contextSent(t.rawBodies[0])).toBeUndefined();
+  });
+
+  it('other A2A errors are not retried as a new conversation', async () => {
+    let calls = 0;
+    const t = setup(() => {
+      calls += 1;
+      return new Response(`data: ${JSON.stringify({ jsonrpc: '2.0', id: '1', error: { code: -32603, message: 'internal error' } })}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    await t.storage.put(a2aContextKey(RPC), 'ctx-current');
+    await t.post([t.msg('$q', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    expect(t.rawBodies.every((b) => contextSent(b) === 'ctx-current')).toBe(true);
+    expect(calls).toBeGreaterThan(0);
+    expect(await t.storage.get(a2aContextKey(RPC))).toBe('ctx-current');
   });
 });

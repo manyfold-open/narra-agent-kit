@@ -2,6 +2,7 @@ import { type BroadcastScheduleResult, type RoomPostingRules } from './broadcast
 import { type RecallTurnResult } from './memory.js';
 import type { AgentSpec, AgentUpdateItem, InboundEvent, LangCode, RoomContext, RoomMemberInfo, TriageDecision, TriageModel } from './types.js';
 import { type WakeGateOptions } from './v2/gate.js';
+export declare function a2aContextKey(rpcUrl: string): string;
 export declare const NARRA_GATEWAY_STATE_SCHEMA = "\nCREATE TABLE IF NOT EXISTS narra_gateway_state (\n  agent_id TEXT PRIMARY KEY,\n  last_broadcast_iso TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\n";
 export interface NarraGatewayEnv {
     DB?: D1Database;

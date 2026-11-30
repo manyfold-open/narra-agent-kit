@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AgentSpec } from '../src/index.js';
+import { a2aContextKey, type AgentSpec } from '../src/index.js';
 import { createRoomSim, type SimAgentDef, type SimRouter } from './v2-room-sim.js';
 
 // Room-level promises for the chat-native pipeline, checked with several agents in one room:
@@ -898,5 +898,33 @@ describe('room routing: one decision for the room', () => {
     const q = await sim.say(PIKA, '晚餐吃啥好？');
     await sim.run(40_000);
     expect(sim.answersTo(q)).toHaveLength(1);
+  });
+});
+
+// zack test, 2026-11-30: the official agents were swapped for new Manyfold agents. Every room still
+// held the old agent's conversation id, the new agent rejected it, and nobody got an answer.
+describe('v2 room: swapping the agent behind an official account', () => {
+  it('the first ask after the swap is answered by that agent, once', async () => {
+    const sim = createRoomSim([food(), events()], HUMANS);
+    const foodAgent = sim.agent('FOOD');
+    await foodAgent.room.storage.put(a2aContextKey(`https://a2a.test/${foodAgent.id.slice(7, 11)}`), 'ctx-from-the-old-agent');
+    await foodAgent.room.storage.put('a2aContextId', 'ctx-from-the-old-agent');
+    const q = await sim.say(ZACK, '有好吃的火鍋嗎？');
+    await sim.run(180_000);
+    expect(sim.answersTo(q)).toEqual(['FOOD']);
+  });
+
+  it('the follow-up stays in the new conversation', async () => {
+    const sim = createRoomSim([food(), events()], HUMANS);
+    const foodAgent = sim.agent('FOOD');
+    await foodAgent.room.storage.put(a2aContextKey(`https://a2a.test/${foodAgent.id.slice(7, 11)}`), 'ctx-from-the-old-agent');
+    await sim.say(ZACK, '有好吃的火鍋嗎？');
+    await sim.run(180_000);
+    const q2 = await sim.say(ZACK, '晚餐吃啥好？');
+    await sim.run(180_000);
+    expect(sim.answersTo(q2)).toEqual(['FOOD']);
+    const sent = foodAgent.brainPrompts.map((p) => (JSON.parse(p) as { params: { message: { contextId?: string } } }).params.message.contextId);
+    expect(sent.at(-1)).toMatch(/^ctx-/);
+    expect(sent.at(-1)).not.toBe('ctx-from-the-old-agent');
   });
 });

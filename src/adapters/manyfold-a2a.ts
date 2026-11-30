@@ -387,6 +387,18 @@ export interface RunA2ATurnResult {
   text: string;
   contextId: string | null;
   taskId: string | null;
+  /** True when the stored contextId was rejected and the turn was re-sent as a new conversation. */
+  contextReset?: boolean;
+}
+
+/**
+ * True when the A2A server no longer knows the contextId (or task) the caller sent: the agent
+ * behind the credential changed, or its conversation store was reset. JSON-RPC -32001 is
+ * A2A's TaskNotFoundError; some servers answer with a 404 instead.
+ */
+export function isStaleContextError(err: unknown): boolean {
+  if (!(err instanceof A2AError)) return false;
+  return /-32001|(?:task|context)[^"]{0,20}not found|HTTP 404/i.test(err.message);
 }
 
 /**
@@ -410,6 +422,19 @@ export function normalizeA2AOutput(raw: string, lang?: LangCode): { text: string
  * returning both the final answer text and session metadata (`contextId`, `taskId`).
  */
 export async function runManyfoldA2ATurnWithMeta(options: RunA2AOptions): Promise<RunA2ATurnResult> {
+  try {
+    return await runA2ATurnOnce(options, '');
+  } catch (err) {
+    // A contextId belongs to one agent. When the server no longer knows it, every retry with the
+    // same id fails the same way, so start a new conversation once instead of giving up.
+    if (!options.contextId || !isStaleContextError(err)) throw err;
+    const { contextId: _stale, ...fresh } = options;
+    const res = await runA2ATurnOnce(fresh, ':fresh');
+    return { ...res, contextReset: true };
+  }
+}
+
+async function runA2ATurnOnce(options: RunA2AOptions, messageIdSuffix: string): Promise<RunA2ATurnResult> {
   const { credential, envelope, eventId } = options;
   const doFetch = options.fetchImpl ?? fetch;
   const controller = new AbortController();
@@ -432,7 +457,7 @@ export async function runManyfoldA2ATurnWithMeta(options: RunA2AOptions): Promis
           message: {
             kind: 'message',
             role: 'user',
-            messageId: `narra-gw-${await shortEventHash(eventId)}`,
+            messageId: `narra-gw-${await shortEventHash(eventId + messageIdSuffix)}`,
             ...(options.contextId ? { contextId: options.contextId } : {}),
             parts: [{ kind: 'text', text: envelope }],
           },
