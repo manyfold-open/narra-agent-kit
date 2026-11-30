@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   CLAIM_REACTION,
   a2aContextKey,
+  a2aContextStartedKey,
+  DEFAULT_A2A_CONTEXT_MAX_AGE_MS,
   UsageBudget,
   asksSomething,
   chatBehaviourNote,
@@ -1146,13 +1148,19 @@ describe('A2A conversation id after the agent behind the credential changes', ()
     });
   const contextSent = (raw: string | undefined) =>
     (JSON.parse(raw ?? '{}') as { params?: { message?: { contextId?: string } } }).params?.message?.contextId;
+  // A conversation this room started at the test clock's start (setup's first nowMs).
+  const T0 = Date.UTC(2026, 10, 25, 12, 0, 0);
+  const seedContext = async (t: ReturnType<typeof setup>, id: string, startedAt = T0) => {
+    await t.storage.put(a2aContextKey(RPC), id);
+    await t.storage.put(a2aContextStartedKey(RPC), startedAt);
+  };
   const answers = (t: ReturnType<typeof setup>) =>
     t.sent.filter((s) => s.type === 'm.room.message').map((s) => String(s.body.body));
 
   it('a rejected contextId is dropped and the same turn is sent once as a new conversation', async () => {
     let t!: ReturnType<typeof setup>;
     t = setup(() => (contextSent(t.rawBodies.at(-1)) === 'ctx-old-agent' ? staleError() : sseWith('今天三則 AI 新聞。', 'ctx-new-agent')));
-    await t.storage.put(a2aContextKey(RPC), 'ctx-old-agent');
+    await seedContext(t, 'ctx-old-agent');
     await t.post([t.msg('$q', '@AI in 5 今天有什麼新聞', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
     await t.runAlarmsFor(30_000);
     expect(t.rawBodies.map(contextSent)).toEqual(['ctx-old-agent', undefined]);
@@ -1166,7 +1174,7 @@ describe('A2A conversation id after the agent behind the credential changes', ()
   it('the next turn continues the new conversation', async () => {
     let t!: ReturnType<typeof setup>;
     t = setup(() => (contextSent(t.rawBodies.at(-1)) === 'ctx-old-agent' ? staleError() : sseWith('ok', 'ctx-new-agent')));
-    await t.storage.put(a2aContextKey(RPC), 'ctx-old-agent');
+    await seedContext(t, 'ctx-old-agent');
     await t.post([t.msg('$q1', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
     await t.runAlarmsFor(30_000);
     t.advance(60_000);
@@ -1203,11 +1211,38 @@ describe('A2A conversation id after the agent behind the credential changes', ()
         headers: { 'content-type': 'text/event-stream' },
       });
     });
-    await t.storage.put(a2aContextKey(RPC), 'ctx-current');
+    await seedContext(t, 'ctx-current');
     await t.post([t.msg('$q', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
     await t.runAlarmsFor(30_000);
     expect(t.rawBodies.every((b) => contextSent(b) === 'ctx-current')).toBe(true);
     expect(calls).toBeGreaterThan(0);
     expect(await t.storage.get(a2aContextKey(RPC))).toBe('ctx-current');
   });
+  // 2026-11-30: mfd-guide answered from a conversation started before its new AGENTS.md rule, and
+  // AI in 5's group conversation had grown to 594k input tokens. A room's conversation now ends
+  // after DEFAULT_A2A_CONTEXT_MAX_AGE_MS and the next turn starts a new one.
+  it('keeps a conversation for a while, then starts a new one so new instructions apply', async () => {
+    let n = 0;
+    const t = setup(() => sseWith('ok', `ctx-${++n}`));
+    await t.post([t.msg('$q1', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    t.advance(60 * 60_000);
+    await t.post([t.msg('$q2', '@AI in 5 那第二則呢', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    t.advance(DEFAULT_A2A_CONTEXT_MAX_AGE_MS);
+    await t.post([t.msg('$q3', '@AI in 5 今天呢', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    expect(t.rawBodies.map(contextSent)).toEqual([undefined, 'ctx-1', undefined]);
+    expect(await t.storage.get(a2aContextKey(RPC))).toBe('ctx-3');
+  });
+
+  it('a conversation saved without a start time is old, and is not sent', async () => {
+    const t = setup(() => sseWith('ok', 'ctx-new'));
+    await t.storage.put(a2aContextKey(RPC), 'ctx-from-before-rotation');
+    await t.post([t.msg('$q', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(30_000);
+    expect(contextSent(t.rawBodies[0])).toBeUndefined();
+    expect(await t.storage.get(a2aContextKey(RPC))).toBe('ctx-new');
+  });
 });
+

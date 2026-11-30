@@ -133,20 +133,49 @@ const LEGACY_A2A_CONTEXT_KEY = 'a2aContextId';
 export function a2aContextKey(rpcUrl: string): string {
   return `a2aContextId:${rpcUrl}`;
 }
-async function loadA2AContextId(storage: DurableObjectStorage, rpcUrl: string): Promise<string | undefined> {
-  return storage.get<string>(a2aContextKey(rpcUrl)).catch(() => undefined);
+/** When the room's current conversation with that agent started (epoch ms). */
+export function a2aContextStartedKey(rpcUrl: string): string {
+  return `a2aContextStartedAt:${rpcUrl}`;
+}
+/**
+ * How long one room keeps one Manyfold conversation. A Codex conversation keeps the instructions
+ * (AGENTS.md) it started with and grows with every turn: on 2026-11-30 mfd-guide answered from a
+ * conversation started before its new rule was uploaded, and AI in 5's group conversation reached
+ * 594k input tokens. Each turn's envelope already carries the room's recent history, so a new
+ * conversation every few hours loses nothing the room needs.
+ */
+export const DEFAULT_A2A_CONTEXT_MAX_AGE_MS = 3 * 60 * 60_000;
+async function loadA2AContextId(
+  storage: DurableObjectStorage,
+  rpcUrl: string,
+  nowMs: number,
+  maxAgeMs: number = DEFAULT_A2A_CONTEXT_MAX_AGE_MS,
+): Promise<string | undefined> {
+  const id = await storage.get<string>(a2aContextKey(rpcUrl)).catch(() => undefined);
+  if (!id) return undefined;
+  const startedAt = await storage.get<number>(a2aContextStartedKey(rpcUrl)).catch(() => undefined);
+  // An id saved before start times were kept has no age: it is old, so it starts over too.
+  if (typeof startedAt !== 'number' || nowMs - startedAt >= maxAgeMs) {
+    await storage.delete(a2aContextKey(rpcUrl)).catch(() => undefined);
+    await storage.delete(a2aContextStartedKey(rpcUrl)).catch(() => undefined);
+    return undefined;
+  }
+  return id;
 }
 async function saveA2AContextId(
   storage: DurableObjectStorage,
   rpcUrl: string,
   stored: string | undefined,
   res: { contextId: string | null; contextReset?: boolean },
+  nowMs: number,
 ): Promise<void> {
   const key = a2aContextKey(rpcUrl);
   if (res.contextId && (res.contextId !== stored || res.contextReset)) {
     await storage.put(key, res.contextId).catch(() => undefined);
+    await storage.put(a2aContextStartedKey(rpcUrl), nowMs).catch(() => undefined);
   } else if (res.contextReset) {
     await storage.delete(key).catch(() => undefined);
+    await storage.delete(a2aContextStartedKey(rpcUrl)).catch(() => undefined);
   }
   await storage.delete(LEGACY_A2A_CONTEXT_KEY).catch(() => undefined);
 }
@@ -307,6 +336,8 @@ export interface NarraGatewayConfig<TEnv extends NarraGatewayEnv = NarraGatewayE
     reactionsToSelf?: string[];
     /** Start a fresh Manyfold conversation for every turn instead of one per room. */
     freshContext?: boolean;
+    /** How long a room keeps one Manyfold conversation (default DEFAULT_A2A_CONTEXT_MAX_AGE_MS). */
+    contextMaxAgeMs?: number;
     /**
      * Ask the Workers AI ask model whether a message is a real question or need: before claiming one
      * that fits this agent no better than another (low margin), and before a text reply to the agent's
@@ -604,7 +635,7 @@ async function runWorkersAiResilienceFallback(
 
   const model = modelName?.trim() || DEFAULT_WORKERS_AI_TRIAGE_MODEL;
   const langLabel = foreignLang
-    ? `the language of the user's message (${foreignLang}), not Chinese or English`
+    ? `English (the user wrote in ${foreignLang}; this chat answers languages other than Chinese and English in English)`
     : lang === 'zh-Hant'
       ? 'Traditional Chinese (繁體中文)'
       : lang === 'zh-Hans'
@@ -3597,7 +3628,9 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
             : Promise.resolve(undefined),
         ]);
         if (!cred || !cred.url || !cred.token) throw new A2AError('No A2A credential available for Narra gateway.', false);
-        const storedContextId = cfg.v2?.freshContext ? undefined : await loadA2AContextId(this.ctx.storage, cred.url);
+        const storedContextId = cfg.v2?.freshContext
+          ? undefined
+          : await loadA2AContextId(this.ctx.storage, cred.url, this.nowMs(), cfg.v2?.contextMaxAgeMs);
 
         const envelope = buildPromptEnvelope({
           event: turn.event,
@@ -3643,7 +3676,7 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
         await stream.chain;
         await this.v2Budget(spec).add('brain', this.nowMs());
         raw = res.text;
-        if (!cfg.v2?.freshContext) await saveA2AContextId(this.ctx.storage, cred.url, storedContextId, res);
+        if (!cfg.v2?.freshContext) await saveA2AContextId(this.ctx.storage, cred.url, storedContextId, res, this.nowMs());
       } finally {
         clearInterval(typingTimer);
         if (showTyping) await this.matrixOp({ op: 'typing', roomId, typing: false }).catch(() => undefined);
@@ -4396,15 +4429,15 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
               if (!cred || !cred.url || !cred.token) {
                 throw new A2AError('No A2A credential available for Narra gateway.', false);
               }
-              const storedContextId = await loadA2AContextId(this.ctx.storage, cred.url);
+              const storedContextId = await loadA2AContextId(this.ctx.storage, cred.url, this.nowMs(), cfg.v2?.contextMaxAgeMs);
 
               const envelopeFields = {
                 ...(extraFields ?? {}),
                 ...(decision.reason === 'group_fallback' ? { routing_note: GROUP_FALLBACK_NOTE } : {}),
                 ...(foreignReplyLang
                   ? {
-                      reply_language: foreignReplyLang,
-                      reply_language_note: `The message is in "${foreignReplyLang}". Reply entirely in that language, keeping names, links and addresses as they are.`,
+                      reply_language: 'en',
+                      reply_language_note: `The message is in "${foreignReplyLang}". This chat answers languages other than Chinese and English in English: reply entirely in English, keeping names, links and addresses as they are.`,
                     }
                   : {}),
               };
@@ -4428,14 +4461,17 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
                   envelope,
                   eventId: nextTurn.event.eventId,
                   ...(storedContextId ? { contextId: storedContextId } : {}),
-                  timeoutMs: 15_000,
+                  // Same wait as v2: at 15s, Codex answers (13-50s) were thrown away and the Workers
+                  // AI backup answered instead (Manyfold Data DM, 2026-11-30 16:52).
+                  timeoutMs: cfg.v2?.brainTimeoutMs ?? DEFAULT_BRAIN_TIMEOUT_MS,
                   fetchImpl: cfg.fetchImpl,
                 });
                 rawAnswer = a2aRes.text;
-                await saveA2AContextId(this.ctx.storage, cred.url, storedContextId, a2aRes);
+                await saveA2AContextId(this.ctx.storage, cred.url, storedContextId, a2aRes, this.nowMs());
               } catch (a2aErr) {
                 if (storedContextId && isStaleContextError(a2aErr)) {
                   await this.ctx.storage.delete(a2aContextKey(cred.url)).catch(() => undefined);
+                  await this.ctx.storage.delete(a2aContextStartedKey(cred.url)).catch(() => undefined);
                 }
                 // Resilience circuit-breaker: Manyfold A2A stays 100% primary; ONLY if Manyfold A2A
                 // fails on a directly addressed turn when Workers AI is bound + enableA2AFailureReply is on,

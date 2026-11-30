@@ -952,10 +952,14 @@ export function createAskTriageModel(ai, options = {}) {
 }
 export async function routeEvent(event, context, spec, options = {}) {
     const decision = await routeEventCore(event, context, spec, options);
-    if (decision.replyLang)
-        return isZhOrEn(decision.replyLang) ? { ...decision, replyLang: undefined } : decision;
+    // Another language (replyLang, e.g. ja) is answered in English, so everything shown in that
+    // language (status bubble, templates, backup) uses English too: Japanese kanji would otherwise read
+    // as Simplified Chinese and the status bubble came out in Chinese.
+    if (decision.replyLang) {
+        return isZhOrEn(decision.replyLang) ? { ...decision, replyLang: undefined } : { ...decision, detectedLang: 'en' };
+    }
     const foreign = detectForeignLanguage(event.text ?? '');
-    return foreign ? { ...decision, replyLang: foreign } : decision;
+    return foreign ? { ...decision, replyLang: foreign, detectedLang: 'en' } : decision;
 }
 async function routeEventCore(event, context, spec, options = {}) {
     const nowMs = options.nowMs ?? Date.now();
