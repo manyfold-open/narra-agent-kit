@@ -95,6 +95,7 @@ export declare function fetchRoomMessagesBackstop(login: MatrixLogin, roomId: st
     from?: string;
     dir?: 'f' | 'b';
     limit?: number;
+    types?: string[];
 }, fetchImpl?: typeof fetch): Promise<{
     events: InboundEvent[];
     nextBatch?: string;

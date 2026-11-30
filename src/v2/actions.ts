@@ -56,6 +56,8 @@ export function chatBehaviourNote(opts: {
   proactive?: boolean;
   /** Another agent's reply to current_message pointed to this agent. */
   handoff?: boolean;
+  /** The room's router chose this agent for current_message (see room-router.ts). */
+  routed?: 'ask' | 'continuation' | 'ack';
 }): string {
   const lines = [
     'You are a member of a Narra Messenger chat where humans and AI agents talk together. Behave like a thoughtful person in a messenger, not like a website or a support bot.',
@@ -84,6 +86,21 @@ export function chatBehaviourNote(opts: {
   if (opts.chatType === 'group' && opts.handoff) {
     lines.push(
       'Another agent in the room pointed to you for a person\'s question (current_message, or when current_message is that agent\'s line, the person\'s message just before it in conversation_so_far). Answer that question yourself now; do not point anywhere else.',
+    );
+    return lines.join('\n');
+  }
+  if (opts.chatType === 'group' && opts.routed === 'ack') {
+    lines.push('current_message thanks or acknowledges you. Answer with [REACT <emoji>] alone, never text.');
+    return lines.join('\n');
+  }
+  if (opts.chatType === 'group' && (opts.routed === 'ask' || opts.routed === 'continuation')) {
+    lines.push(
+      opts.routed === 'continuation'
+        ? 'The room already decided that current_message continues your conversation (a follow-up, or an answer to your question), so it is yours, however short. Answer it now; carry on with what you offered, or ask one short line to clarify.'
+        : 'Nobody @mentioned you, but the room already decided that current_message is about your speciality and that you are the one to answer it. Do not judge again whether it is yours: answer it now, with what you know and your data.',
+      '- If your data has nothing exact, give the closest useful thing you do have and say plainly what you could not find, in one line. That is an answer.',
+      '- Only if it plainly asks for another agent\'s speciality, answer one short line handing it over with @ and that agent\'s name (for example "@Spotted London knows this better").',
+      '- [NO_REPLY] only if it is clearly people chatting among themselves after all.',
     );
     return lines.join('\n');
   }

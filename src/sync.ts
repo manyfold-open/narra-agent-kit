@@ -61,7 +61,7 @@ export const SYNC_FILTER = JSON.stringify({
   room: {
     timeline: {
       limit: 50,
-      types: ['m.room.message', 'm.reaction', 'm.room.redaction', 'ai.narra.claim'],
+      types: ['m.room.message', 'm.reaction', 'm.room.redaction', 'ai.narra.claim', 'ai.narra.profile', 'ai.narra.route'],
     },
     state: { types: ['m.room.member'] },
     ephemeral: { types: [] },
@@ -279,7 +279,7 @@ export async function matrixSyncRequest(
 export async function fetchRoomMessagesBackstop(
   login: MatrixLogin,
   roomId: string,
-  options: { from?: string; dir?: 'f' | 'b'; limit?: number } = {},
+  options: { from?: string; dir?: 'f' | 'b'; limit?: number; types?: string[] } = {},
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ events: InboundEvent[]; nextBatch?: string; prevBatch?: string }> {
   const url = new URL(
@@ -288,6 +288,7 @@ export async function fetchRoomMessagesBackstop(
   url.searchParams.set('dir', options.dir ?? 'b');
   url.searchParams.set('limit', String(options.limit ?? 50));
   if (options.from) url.searchParams.set('from', options.from);
+  if (options.types?.length) url.searchParams.set('filter', JSON.stringify({ types: options.types }));
 
   const response = await fetchWithDeadline(fetchImpl, url.toString(), {
     headers: { authorization: `Bearer ${login.accessToken}` },

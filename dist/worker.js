@@ -7,13 +7,14 @@ import { detectExplicitLangSwitch, detectLang, isZhOrEn, stripAgentMentions } fr
 import { MemoryStore, handleStandardMemoryCommand, } from './memory.js';
 import { editContent, messageContent, plainMentions } from './mentions.js';
 import { shouldQuote } from './quote.js';
-import { AGENT_CHAIN_CAP, AGENT_CHAIN_RETRY_MS, AgentChainTracker, DEFAULT_SESSION_WINDOW_MS, DEFAULT_WORKERS_AI_TRIAGE_MODEL, createAskTriageModel, createWorkersAiTriageModel, executePoliteYield, hashFraction, hasPeerAnsweredTimeline, peerSessionWithSender, hasPeerRepliedAfter, inspectRoomPeers, isChainExhaustedError, isContextualRewrite, isSelfMentioned, routeEvent, } from './router.js';
+import { AGENT_CHAIN_CAP, AGENT_CHAIN_RETRY_MS, AgentChainTracker, DEFAULT_SESSION_WINDOW_MS, DEFAULT_WORKERS_AI_TRIAGE_MODEL, createAskTriageModel, createWorkersAiTriageModel, executePoliteYield, hashFraction, hasPeerAnsweredTimeline, peerSessionWithSender, hasPeerRepliedAfter, inspectRoomPeers, isChainExhaustedError, isContextualRewrite, isAimedElsewhere, isSelfMentioned, routeEvent, } from './router.js';
 import { fetchEventContext, fetchMatrixCredential, fetchNarraChatMessagesBackstop, fetchRoomMessagesBackstop, matrixSyncRequest, redactSecrets, SyncError, syncOnce, fetchWithDeadline, } from './sync.js';
 import { chatBehaviourNote, parseBrainOutput } from './v2/actions.js';
 import { DEFAULT_DAILY_RELEVANCE_LIMIT, NARRA_USAGE_SCHEMA, parseLimit, UsageBudget } from './v2/budget.js';
 import { claimPriority, decideWake } from './v2/gate.js';
 import { checkReplyHelps } from './v2/reply-check.js';
-import { CLAIM_EVENT_TYPE, CLAIM_REACTION, CLAIM_RETRY_REASON, applyClaimReaction, applyClaimRedaction, buildLedgerSummary, emptyRoomState, peerAnswered, peerHandoff, peerClaimHolder, pruneClaims, } from './v2/ledger.js';
+import { CLAIM_EVENT_TYPE, CLAIM_REACTION, CLAIM_RETRY_REASON, applyClaimReaction, applyClaimRedaction, buildLedgerSummary, claimsOn, conversationOwner, emptyRoomState, peerAnswered, peerHandoff, peerClaimHolder, pruneClaims, } from './v2/ledger.js';
+import { PROFILE_EVENT_TYPE, ROUTE_EVENT_TYPE, ROUTE_RECHECK_MS, ROUTE_WAIT_MS, parseProfileEvent, parseRouteEvent, profileEventContent, pruneRoutes, routeEventContent, routeFor, routeMessage, routerAgents, routerFor, } from './v2/room-router.js';
 import { pipelineForRoom } from './v2/pipeline.js';
 import { continuousStreamText, newStreamContinuity, shouldFlushStream, streamableText } from './v2/stream.js';
 import { languageName, matchScript, replyLanguageFor } from './v2/language.js';
@@ -611,7 +612,7 @@ export class BaseNarraMatrixSync {
         }
         if (op.op === 'recentMessages') {
             try {
-                const res = await fetchRoomMessagesBackstop(login, op.roomId, { dir: 'b', limit: op.limit ?? 8 }, fetchImpl);
+                const res = await fetchRoomMessagesBackstop(login, op.roomId, { dir: 'b', limit: op.limit ?? 8, ...(op.types?.length ? { types: op.types } : {}) }, fetchImpl);
                 return { ok: true, events: res.events };
             }
             catch {
@@ -631,6 +632,11 @@ export class BaseNarraMatrixSync {
             const txnId = op.txnId || crypto.randomUUID();
             url = `${roomBase}/send/${CLAIM_EVENT_TYPE}/${enc(txnId)}`;
             body = { target: op.eventId, priority_milli: op.priorityMilli, reason: op.reason };
+        }
+        else if (op.op === 'event') {
+            const txnId = op.txnId || crypto.randomUUID();
+            url = `${roomBase}/send/${enc(op.type)}/${enc(txnId)}`;
+            body = op.content;
         }
         else if (op.op === 'redact') {
             const txnId = op.txnId || crypto.randomUUID();
@@ -1634,6 +1640,8 @@ export class BaseNarraRoomCoordinator {
             if (!payload || !Array.isArray(payload.events)) {
                 return Response.json({ ok: false, error: 'bad_events_payload' }, { status: 400 });
             }
+            // Replies and 👀 this agent left on messages that were taken back; removed once the lock is released.
+            const recalled = [];
             const outcome = await this.runLocked(async () => {
                 const nowMs = this.nowMs();
                 if (payload.selfMatrixId && payload.selfMatrixId.startsWith('@')) {
@@ -1713,6 +1721,22 @@ export class BaseNarraRoomCoordinator {
                     }
                     if (ev.kind === 'redaction' && ev.redactsEventId) {
                         const targetId = ev.redactsEventId;
+                        // A person took back a message this agent already answered: the answer and its 👀 go too.
+                        // An agent's output exists only while the message it answers does.
+                        const recalledByPerson = !isNarraAgent(ev.senderId) && ev.senderId !== selfMatrixId;
+                        if (recalledByPerson && selfMatrixId) {
+                            for (const h of history) {
+                                if (h.senderId === selfMatrixId && h.answersEventId === targetId && !h.isBroadcast) {
+                                    recalled.push(h.eventId);
+                                    if (h.ownEyesEventId)
+                                        recalled.push(h.ownEyesEventId);
+                                }
+                            }
+                            for (const c of claimsOn(v2State, targetId)) {
+                                if (c.agentId === selfMatrixId && c.reactionEventId)
+                                    recalled.push(c.reactionEventId);
+                            }
+                        }
                         if (applyClaimRedaction(v2State, targetId, ev.redactionReason))
                             v2Dirty = true;
                         if (!redactedSet.has(targetId)) {
@@ -1733,6 +1757,22 @@ export class BaseNarraRoomCoordinator {
                         if (latestHumanEventId === targetId) {
                             const prevHuman = [...history].reverse().find((h) => !h.isAgent && !isNarraAgent(h.senderId));
                             latestHumanEventId = prevHuman?.eventId;
+                        }
+                        continue;
+                    }
+                    if (ev.kind === 'profile') {
+                        const profile = parseProfileEvent(ev);
+                        if (profile) {
+                            v2State.profiles = { ...(v2State.profiles ?? {}), [profile.agentId]: profile };
+                            v2Dirty = true;
+                        }
+                        continue;
+                    }
+                    if (ev.kind === 'route') {
+                        const route = parseRouteEvent(ev);
+                        if (route) {
+                            v2State.routes = { ...pruneRoutes(v2State.routes ?? {}, nowMs), [ev.eventId]: route };
+                            v2Dirty = true;
                         }
                         continue;
                     }
@@ -1924,6 +1964,19 @@ export class BaseNarraRoomCoordinator {
                     nextAlarmAt,
                 };
             });
+            if (recalled.length && outcome && 'ok' in outcome) {
+                const meta = await this.ctx.storage.get('roomMeta');
+                for (const id of [...new Set(recalled)].filter((x) => !x.startsWith('sent:'))) {
+                    await this.matrixOp({
+                        op: 'redact',
+                        roomId: meta?.roomId ?? payload.roomId ?? '',
+                        eventId: id,
+                        txnId: await deterministicTxnId(`recall:${id}`),
+                        reason: 'narra:question-recalled',
+                    }).catch(() => undefined);
+                }
+                await appendDoLog(this.ctx.storage, `v2 recalled: removed ${recalled.length} of this agent's outputs on a taken-back message`, this.nowMs(), this.env);
+            }
             return Response.json(outcome);
         }
         return Response.json({ ok: false, error: 'not_found' }, { status: 404 });
@@ -2069,6 +2122,140 @@ export class BaseNarraRoomCoordinator {
     v2Budget(spec) {
         return new UsageBudget(this.env.DB, spec.id);
     }
+    /**
+     * Announces this agent to the room once (`ai.narra.profile`: what it is for, and that it can route),
+     * and now and then reads the announcements other agents made before this one joined.
+     */
+    async ensureV2Profile(roomId, spec) {
+        const cfg = this.getConfig();
+        const role = (cfg.v2?.profile ?? spec.domainDescription).replace(/\s+/g, ' ').trim().slice(0, 400);
+        const content = profileEventContent(spec.name, role);
+        const key = JSON.stringify(content);
+        if ((await this.ctx.storage.get('v2ProfilePosted')) !== key) {
+            const res = await this.matrixOp({
+                op: 'event',
+                roomId,
+                type: PROFILE_EVENT_TYPE,
+                content,
+                txnId: await deterministicTxnId(`profile:${roomId}:${key}`),
+            }).catch(() => null);
+            if (res?.ok)
+                await this.ctx.storage.put('v2ProfilePosted', key);
+        }
+        const nowMs = this.nowMs();
+        const backfilledAt = (await this.ctx.storage.get('v2ProfilesBackfilledAtMs')) ?? 0;
+        if (nowMs - backfilledAt < 6 * 60 * 60_000)
+            return;
+        await this.ctx.storage.put('v2ProfilesBackfilledAtMs', nowMs);
+        const res = await this.matrixOp({ op: 'recentMessages', roomId, limit: 50, types: [PROFILE_EVENT_TYPE] }).catch(() => null);
+        if (!res?.ok || !res.events?.length)
+            return;
+        await this.runLocked(async () => {
+            const latest = (await this.ctx.storage.get('v2State')) ?? emptyRoomState();
+            const profiles = { ...(latest.profiles ?? {}) };
+            for (const ev of res.events ?? []) {
+                const p = ev.kind === 'profile' ? parseProfileEvent(ev) : null;
+                if (p && (!profiles[p.agentId] || profiles[p.agentId].atMs < p.atMs))
+                    profiles[p.agentId] = p;
+            }
+            latest.profiles = profiles;
+            await this.ctx.storage.put('v2State', latest);
+        });
+    }
+    /** The router's job: ask the routing model who the message is for, and tell the room. */
+    async decideRoute(turn, context, spec, state, agents, nowMs) {
+        const cfg = this.getConfig();
+        const eventIds = turn.event.coalescedEventIds ?? [turn.event.eventId];
+        const roles = agents.flatMap((id) => {
+            if (id === spec.matrixId)
+                return [{ agentId: id, name: spec.name, role: cfg.v2?.profile ?? spec.domainDescription }];
+            const p = state.profiles?.[id];
+            return p ? [{ agentId: id, name: p.name, role: p.role }] : [];
+        });
+        const owner = conversationOwner(context.recentHistory, turn.event, nowMs);
+        const mentionNames = [spec.name, ...(spec.aliases ?? []), ...context.members.flatMap((m) => (m.displayName ? [m.displayName] : []))];
+        const started = this.nowMs();
+        const verdict = await routeMessage(this.env.AI, {
+            text: stripAgentMentions(turn.event.text ?? '', mentionNames).trim(),
+            senderName: turn.event.senderName ?? 'someone',
+            senderId: turn.event.senderId,
+            agents: roles,
+            history: context.recentHistory.filter((h) => !eventIds.includes(h.eventId)),
+            ...(owner?.via === 'thread' ? { talkingWith: owner.agentId } : {}),
+            ...(owner?.via === 'open_question' ? { openQuestionFrom: owner.agentId } : {}),
+        }, { model: cfg.v2?.routerModel ?? this.env.AI_TRIAGE_MODEL ?? DEFAULT_WORKERS_AI_TRIAGE_MODEL, timeoutMs: 4_000 });
+        if (!verdict) {
+            await appendDoLog(this.ctx.storage, `v2 route failed ${turn.event.eventId}: routing model unavailable`, this.nowMs(), this.env);
+            return undefined;
+        }
+        const route = {
+            target: eventIds[0],
+            ...(eventIds.length > 1 ? { alsoFor: eventIds.slice(1) } : {}),
+            ...(verdict.to ? { to: verdict.to } : {}),
+            kind: verdict.kind,
+            reason: verdict.reason,
+            router: spec.matrixId ?? '',
+            atMs: nowMs,
+        };
+        const res = await this.matrixOp({
+            op: 'event',
+            roomId: turn.event.roomId,
+            type: ROUTE_EVENT_TYPE,
+            content: routeEventContent(route),
+            txnId: await deterministicTxnId(`route:${eventIds[0]}`),
+        }).catch(() => null);
+        await appendDoLog(this.ctx.storage, `v2 routed ${turn.event.eventId}: model ${this.nowMs() - started}ms${res?.ok ? '' : ' (post failed: others fall back)'}`, this.nowMs(), this.env);
+        await this.runLocked(async () => {
+            const latest = (await this.ctx.storage.get('v2State')) ?? emptyRoomState();
+            latest.routes = { ...pruneRoutes(latest.routes ?? {}, nowMs), [res?.ok && res.eventId ? res.eventId : `local:${eventIds[0]}`]: route };
+            await this.ctx.storage.put('v2State', latest);
+        });
+        return route;
+    }
+    /**
+     * Room routing for an unaddressed group message (see room-router.ts): the room's decision for this
+     * agent, 'wait' while the router is still deciding, or undefined to fall back to this agent's own
+     * gate (routing off, too few routing agents here yet, or no decision in time).
+     */
+    async v2RoomRoute(turn, context, spec, nowMs) {
+        if (this.getConfig().v2?.roomRouting === false || context.chatType !== 'group' || !spec.matrixId)
+            return undefined;
+        // Alone in the room there is nobody to route between.
+        const peerAgents = context.members.filter((m) => m.matrixId !== spec.matrixId && (m.isAgent || isNarraAgent(m.matrixId)));
+        if (peerAgents.length === 0)
+            return undefined;
+        await this.ensureV2Profile(turn.event.roomId, spec);
+        const state = (await this.ctx.storage.get('v2State')) ?? emptyRoomState();
+        const agents = routerAgents(state.profiles ?? {}, spec.matrixId, context.members.map((m) => m.matrixId));
+        if (agents.length < 2)
+            return undefined;
+        const eventIds = turn.event.coalescedEventIds ?? [turn.event.eventId];
+        let route = routeFor(state.routes, eventIds, agents);
+        if (!route) {
+            const router = routerFor(eventIds[0], agents);
+            if (router === spec.matrixId) {
+                route = await this.decideRoute(turn, context, spec, state, agents, nowMs);
+                if (!route)
+                    return undefined;
+            }
+            else {
+                const waitFrom = turn.v2RouteWaitFromMs ?? nowMs;
+                if (nowMs - waitFrom < ROUTE_WAIT_MS) {
+                    await this.updatePendingTurn({ ...turn, v2RouteWaitFromMs: waitFrom, dueAtMs: nowMs + ROUTE_RECHECK_MS });
+                    return 'wait';
+                }
+                await appendDoLog(this.ctx.storage, `v2 route timeout ${turn.event.eventId}: nothing from ${router} in ${ROUTE_WAIT_MS}ms`, nowMs, this.env);
+                return undefined;
+            }
+        }
+        const nameOf = (id) => (id ? (id === spec.matrixId ? spec.name : (state.profiles?.[id]?.name ?? id)) : 'nobody');
+        await appendDoLog(this.ctx.storage, `v2 route ${turn.event.eventId}: to=${nameOf(route.to)} kind=${route.kind} reason=${route.reason} by=${nameOf(route.router)} after=${nowMs - turn.event.timestampMs}ms`, nowMs, this.env);
+        if (route.to !== spec.matrixId || route.kind === 'none') {
+            return { wake: false, reason: 'routed_elsewhere', delayMs: 0, claim: false, direct: false };
+        }
+        const kind = route.kind;
+        return { wake: true, reason: 'routed', delayMs: 0, claim: kind !== 'ack', direct: false, score: 1, routed: kind };
+    }
     async v2Gate(event, context, spec, mode, nowMs) {
         const cfg = this.getConfig();
         const budget = this.v2Budget(spec);
@@ -2139,6 +2326,8 @@ export class BaseNarraRoomCoordinator {
     mayReactInGroup(context, decision) {
         if (context.chatType !== 'group' || decision.direct)
             return true;
+        if (decision.reason === 'routed')
+            return decision.routed === 'ack' || decision.routed === 'continuation';
         return decision.reason === 'your_conversation' || decision.reason === 'answers_your_question' || decision.reason === 'reaction_to_you';
     }
     describeGate(decision, relevance) {
@@ -2231,6 +2420,7 @@ export class BaseNarraRoomCoordinator {
                 timestampMs: at,
                 ...(isBroadcast ? { isBroadcast: true } : { answersEventId: turn.event.eventId }),
                 ...(replyToEventId ? { replyToEventId } : {}),
+                ...(!isBroadcast && (turn.v2EyesEventId ?? turn.v2ClaimEventId) ? { ownEyesEventId: turn.v2EyesEventId ?? turn.v2ClaimEventId } : {}),
             });
             await this.ctx.storage.put('recentHistory', history.slice(-MAX_RECENT_HISTORY));
             const consec = ((await this.ctx.storage.get('consecutiveAgentMessages')) ?? 0) + 1;
@@ -2315,6 +2505,27 @@ export class BaseNarraRoomCoordinator {
                 await appendDoLog(this.ctx.storage, `v2 gate ${turn.event.eventId}: wake=true agent_hint`, nowMs, this.env);
             }
         }
+        if (!decision &&
+            fromHuman &&
+            context.chatType === 'group' &&
+            mode === 'ambient' &&
+            !isSelfMentioned(turn.event, spec) &&
+            !context.replyToTarget?.isSelf &&
+            !isAimedElsewhere(turn.event, context, spec)) {
+            // The room decides who answers an unaddressed message; this agent's own gate is the fallback.
+            const routed = await this.v2RoomRoute(turn, context, spec, nowMs);
+            if (routed === 'wait')
+                return;
+            if (routed) {
+                decision = routed;
+                await appendDoLog(this.ctx.storage, `v2 gate ${turn.event.eventId}: wake=${routed.wake} ${routed.reason}${routed.routed ? ` (${routed.routed})` : ''}`, nowMs, this.env);
+                if (!decision.wake) {
+                    await this.removePendingTurn(turn.event.eventId);
+                    return;
+                }
+                turn.v2Decision = decision;
+            }
+        }
         if (!decision) {
             const gated = await this.v2Gate(turn.event, context, spec, mode, nowMs);
             decision = gated.decision;
@@ -2381,9 +2592,11 @@ export class BaseNarraRoomCoordinator {
                 const txnId = await deterministicTxnId(count ? `claim:${turn.event.eventId}:${count}` : `claim:${turn.event.eventId}`);
                 // Integers only: Synapse refuses an event with a float anywhere in it (canonical JSON).
                 const priorityMilli = Math.round(claimPriority(decision) * 1000);
-                // Addressed: a visible 👀 at once (it always answers). Otherwise the claim is a hidden room event
-                // until this agent actually answers, so people never see a 👀 that is taken back.
-                const claim = decision.direct
+                // Addressed, or chosen by the room's router: a visible 👀 at once (the room already decided this
+                // agent answers, so people see at once that it was picked up). Otherwise the claim is a hidden
+                // room event until this agent actually answers, so people never see a 👀 that is taken back.
+                const eyesNow = decision.direct || decision.routed === 'ask' || decision.routed === 'continuation';
+                const claim = eyesNow
                     ? await this.matrixOp({
                         op: 'react',
                         roomId,
@@ -2395,6 +2608,8 @@ export class BaseNarraRoomCoordinator {
                     : await this.matrixOp({ op: 'claim', roomId, eventId: turn.event.eventId, priorityMilli, reason: decision.reason, txnId });
                 if (claim.ok && claim.eventId) {
                     turn.v2ClaimEventId = claim.eventId;
+                    if (eyesNow && !decision.direct)
+                        turn.v2EyesEventId = claim.eventId;
                     turn.v2ClaimAtMs = this.nowMs();
                     turn.v2ClaimCount = count + 1;
                     await this.updatePendingTurn(turn);
@@ -2459,6 +2674,11 @@ export class BaseNarraRoomCoordinator {
                     .then(async () => {
                     if (stream.suppressed)
                         return;
+                    if (await this.isTurnRedacted(turn)) {
+                        // The person took the message back while the brain was writing: show nothing more.
+                        stream.suppressed = true;
+                        return;
+                    }
                     if (!turn.v2StreamEventId) {
                         if (!decision.direct && (await this.peerAnsweredNow(eventIds, spec.matrixId))) {
                             stream.suppressed = true;
@@ -2546,6 +2766,7 @@ export class BaseNarraRoomCoordinator {
                         chat_behaviour: chatBehaviourNote({
                             chatType: context.chatType,
                             direct: decision.direct,
+                            ...(decision.routed ? { routed: decision.routed } : {}),
                             handoff: decision.reason === 'handoff',
                             proactive: Boolean(turn.v2Proactive),
                             replyLanguage: languageName(replyLang),
@@ -2575,14 +2796,40 @@ export class BaseNarraRoomCoordinator {
             }
             let action = parseBrainOutput(raw);
             nowMs = this.nowMs();
+            if (await this.isTurnRedacted(turn)) {
+                // Taken back while the brain was working: no answer, and nothing this turn showed stays.
+                if (turn.v2StreamEventId) {
+                    await this.matrixOp({
+                        op: 'redact',
+                        roomId,
+                        eventId: turn.v2StreamEventId,
+                        txnId: await deterministicTxnId(`recall:${turn.v2StreamEventId}`),
+                        reason: 'narra:question-recalled',
+                    }).catch(() => undefined);
+                }
+                if (turn.v2EyesEventId && turn.v2EyesEventId !== turn.v2ClaimEventId) {
+                    await this.matrixOp({
+                        op: 'redact',
+                        roomId,
+                        eventId: turn.v2EyesEventId,
+                        txnId: await deterministicTxnId(`recall:${turn.v2EyesEventId}`),
+                        reason: 'narra:question-recalled',
+                    }).catch(() => undefined);
+                }
+                await this.releaseV2Claim(turn);
+                await appendDoLog(this.ctx.storage, `v2 cancelled ${turn.event.eventId}: the message was taken back`, nowMs, this.env);
+                await this.removePendingTurn(turn.event.eventId);
+                return;
+            }
             if (action.kind === 'reply' &&
                 !action.mode &&
                 context.chatType === 'group' &&
                 !decision.direct &&
-                decision.reason === 'your_conversation') {
+                (decision.reason === 'your_conversation' || decision.routed === 'continuation' || decision.routed === 'ack')) {
                 // Thanks, "ok" or a laugh to the agent the person was just talking with: an emoji, never text.
                 // Some brains' own instructions insist on a polite line, so the room rule is enforced here.
-                const ask = await this.v2AskCheck(turn.event, context, spec);
+                // The router already said it is thanks or "ok" ('ack'): no second model call for that.
+                const ask = decision.routed === 'ack' ? false : await this.v2AskCheck(turn.event, context, spec);
                 if (ask === false) {
                     action = { kind: 'react', emoji: '👍' };
                     await appendDoLog(this.ctx.storage, `v2 acknowledgement ${turn.event.eventId}: text turned into an emoji`, this.nowMs(), this.env);
@@ -2596,7 +2843,7 @@ export class BaseNarraRoomCoordinator {
             }
             if (action.kind === 'silent') {
                 await this.releaseV2Claim(turn);
-                await appendDoLog(this.ctx.storage, `v2 silent ${turn.event.eventId} (${decision.reason})`, nowMs, this.env);
+                await appendDoLog(this.ctx.storage, `v2 silent ${turn.event.eventId} (${decision.reason}${decision.routed ? `/${decision.routed}, routed_owner_silent` : ''})`, nowMs, this.env);
                 await this.removePendingTurn(turn.event.eventId);
                 return;
             }

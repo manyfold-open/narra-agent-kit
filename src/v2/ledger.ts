@@ -5,6 +5,7 @@
  */
 import { isNarraAgent } from '../guard.js';
 import type { HistoryTurn, InboundEvent, RoomMemberInfo } from '../types.js';
+import type { AgentProfile, RouteDecision } from './room-router.js';
 
 /** How often the agent speaks in this room. */
 export type ReplyMode = 'ambient' | 'mention' | 'quiet';
@@ -61,6 +62,10 @@ export interface V2RoomState {
   claimReactions: Record<string, string>;
   /** target event id -> how many claims on it were released without an answer */
   released?: Record<string, number>;
+  /** agent id -> what it announced it is for (`ai.narra.profile`), see room-router.ts */
+  profiles?: Record<string, AgentProfile>;
+  /** route event id -> the router's decision for one message (`ai.narra.route`) */
+  routes?: Record<string, RouteDecision>;
 }
 
 export function emptyRoomState(): V2RoomState {

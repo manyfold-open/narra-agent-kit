@@ -72,6 +72,16 @@ export function chatBehaviourNote(opts) {
         lines.push('Another agent in the room pointed to you for a person\'s question (current_message, or when current_message is that agent\'s line, the person\'s message just before it in conversation_so_far). Answer that question yourself now; do not point anywhere else.');
         return lines.join('\n');
     }
+    if (opts.chatType === 'group' && opts.routed === 'ack') {
+        lines.push('current_message thanks or acknowledges you. Answer with [REACT <emoji>] alone, never text.');
+        return lines.join('\n');
+    }
+    if (opts.chatType === 'group' && (opts.routed === 'ask' || opts.routed === 'continuation')) {
+        lines.push(opts.routed === 'continuation'
+            ? 'The room already decided that current_message continues your conversation (a follow-up, or an answer to your question), so it is yours, however short. Answer it now; carry on with what you offered, or ask one short line to clarify.'
+            : 'Nobody @mentioned you, but the room already decided that current_message is about your speciality and that you are the one to answer it. Do not judge again whether it is yours: answer it now, with what you know and your data.', '- If your data has nothing exact, give the closest useful thing you do have and say plainly what you could not find, in one line. That is an answer.', '- Only if it plainly asks for another agent\'s speciality, answer one short line handing it over with @ and that agent\'s name (for example "@Spotted London knows this better").', '- [NO_REPLY] only if it is clearly people chatting among themselves after all.');
+        return lines.join('\n');
+    }
     if (opts.chatType === 'group' && !opts.direct) {
         lines.push('Nobody @mentioned you, so judge from the room who current_message is for. Read your_open_question, sender_is_talking_with and conversation_so_far:', '- If it continues something you started (an answer to a question you asked, a follow-up to your last reply), it is yours. Answer it, even when it comes from a different person than the one you asked or minutes later, and even if it is only a word or two ("工作", "Holborn", "the second one"). Never answer [NO_REPLY] to an answer to your own question: carry on (do what you offered) or ask one short line to clarify.', '- If it continues another agent\'s conversation, leave it to that agent: [NO_REPLY].', '- Otherwise answer only if it is a real question or need you can clearly help with. If another agent in the room fits much better and nobody has answered, you may say so in one short line that names it with @ (for example "@Spotted London knows this better"), at most once per question.', '- If current_message asks for something another agent in this room is for (food when you do events, events when you do food, and so on), and all you could offer is a substitute from your own speciality, answer [NO_REPLY], even when the person was just talking with you: that agent is waiting and answers as soon as you step back. Never answer "I don\'t have X, but here is Y".', '- If you cannot help with it at all, do not say so: answer [NO_REPLY]. Never reply "I can only talk about X".');
     }

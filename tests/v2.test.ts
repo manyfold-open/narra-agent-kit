@@ -25,6 +25,7 @@ import {
   matchScript,
   toZhHans,
   pipelineForRoom,
+  routerFor,
   roomPostingBlock,
   runSchemaStatements,
   scoreRelevance,
@@ -467,6 +468,10 @@ function setup(
       return Response.json({ event_id: `$redaction_${redactions.length}` });
     }
     const send = /\/send\/([^/]+)\//.exec(url);
+    if (send && send[1] === 'ai.narra.profile') {
+      // The agent announces itself to a room with other agents (room routing); not part of these flows.
+      return Response.json({ event_id: '$profile' });
+    }
     if (send) {
       sent.push({ type: send[1], body: JSON.parse(String(init?.body ?? '{}')) });
       return Response.json({ event_id: `$out_${sent.length}` });
@@ -952,5 +957,151 @@ describe('v2 reply check', () => {
     expect(system.startsWith(REPLY_CHECK_MARKER)).toBe(true);
     expect(system).toMatch(/may stop mid-sentence/);
     expect(system).toMatch(/reports it looked and has nothing/);
+  });
+});
+
+
+describe('v2 room routing (the room decides who answers an unaddressed message)', () => {
+  // One model serves embeddings (the fallback gate) and the router's chat call.
+  const routingAi = (verdict: () => string) => ({
+    run: async (_m: string, input: { text?: string[]; messages?: unknown[] }) =>
+      input.messages
+        ? { response: verdict() }
+        : { data: (input.text ?? []).map((t) => (/AI|新聞|news/i.test(t) ? [1, 0.05] : [0.05, 1])) },
+  });
+  const spottedProfile = (ts: number) => ({
+    event_id: '$prof_spotted',
+    sender: SPOTTED,
+    type: 'ai.narra.profile',
+    origin_server_ts: ts,
+    content: { name: 'Spotted London', role: 'London pop-ups and events', router: 1 },
+  });
+  /** A message id whose router is `who`, so each test knows who routes. */
+  const idRoutedBy = (who: string): string => {
+    for (let i = 0; i < 200; i++) {
+      const id = `$q${i}`;
+      if (routerFor(id, [NEWS, SPOTTED]) === who) return id;
+    }
+    throw new Error('no id');
+  };
+  const setupRouted = (brain: Parameters<typeof setup>[0], verdict: () => string) => {
+    const t = setup(brain, {}, { AI: routingAi(verdict) } as never);
+    return t;
+  };
+
+  it('as the router, routes a question to itself: answers at once with a visible 👀 and tells the room', async () => {
+    const t = setupRouted('今天三則：OpenAI、DeepMind、Anthropic。', () => '{"kind":"ask","agent":"AI in 5","reason":"news"}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(NEWS);
+    await t.post([t.msg(id, '有啥新聞嗎今天')]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).toEqual(['ai.narra.route', 'm.reaction', 'm.room.message']);
+    expect(t.sent[0].body).toMatchObject({ target: id, to: NEWS, kind: 'ask' });
+    expect(t.sent[1].body['m.relates_to']).toMatchObject({ event_id: id, key: CLAIM_REACTION });
+    expect(t.envelopes[0]).toContain('the room already decided');
+    expect(await t.log()).toMatch(new RegExp(`v2 route \\${id}: to=AI in 5 kind=ask`));
+    expect(t.redactions).toEqual([]);
+  });
+
+  it('as the router, routes to another agent: tells the room and never calls its own brain', async () => {
+    const t = setupRouted('should not be called', () => '{"kind":"ask","agent":"Spotted London","reason":"events"}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(NEWS);
+    await t.post([t.msg(id, '週末吃完飯可以去哪裡逛逛')]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).toEqual(['ai.narra.route']);
+    expect(t.sent[0].body).toMatchObject({ to: SPOTTED, kind: 'ask' });
+    expect(t.envelopes).toHaveLength(0);
+    expect(await t.log()).toMatch(/routed_elsewhere/);
+  });
+
+  it('nobody: a need no agent is for gets no answer and no 👀', async () => {
+    const t = setupRouted('should not be called', () => '{"kind":"none","agent":"","reason":"weather"}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(NEWS);
+    await t.post([t.msg(id, '倫敦今天天氣怎麼樣？')]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).toEqual(['ai.narra.route']);
+    expect(t.envelopes).toHaveLength(0);
+  });
+
+  it('follows the router: answers when the room picks it, without its own gate', async () => {
+    const t = setupRouted('今天三則 AI 新聞。', () => {
+      throw new Error('a follower never calls the routing model');
+    });
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(SPOTTED);
+    await t.post([t.msg(id, '我想知道最近發生什麼事')]);
+    await t.runAlarmsFor(2_500); // debounce, then waiting for the router
+    expect(t.envelopes).toHaveLength(0);
+    await t.post([
+      { event_id: '$route', sender: SPOTTED, type: 'ai.narra.route', origin_server_ts: Date.UTC(2026, 10, 25, 12, 0, 3), content: { target: id, to: NEWS, kind: 'ask', reason: 'news' } },
+    ]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).toEqual(['m.reaction', 'm.room.message']);
+    expect(await t.log()).not.toMatch(/v2 gate \$q\d+: wake=\w+ (relevant|low_relevance)/);
+  });
+
+  it('follows the router: stays out when the room picks another agent', async () => {
+    const t = setupRouted('should not be called', () => '{}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(SPOTTED);
+    await t.post([t.msg(id, '有啥新聞嗎今天')]);
+    await t.runAlarmsFor(2_500);
+    await t.post([
+      { event_id: '$route', sender: SPOTTED, type: 'ai.narra.route', origin_server_ts: Date.UTC(2026, 10, 25, 12, 0, 3), content: { target: id, to: SPOTTED, kind: 'continuation', reason: 'follow_up' } },
+    ]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent).toHaveLength(0);
+    expect(t.envelopes).toHaveLength(0);
+  });
+
+  it('falls back to its own gate when the router says nothing in time', async () => {
+    const t = setupRouted('今天三則 AI 新聞。', () => '{}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(SPOTTED);
+    await t.post([t.msg(id, '有啥新聞嗎今天')]);
+    await t.runAlarmsFor(20_000);
+    expect(await t.log()).toMatch(/v2 route timeout/);
+    expect(t.sent.map((s) => s.type)).toContain('m.room.message');
+  });
+
+  it('thanks routed to it: an emoji, never text, and no 👀', async () => {
+    const t = setupRouted('不客氣！', () => '{"kind":"ack","agent":"AI in 5","reason":"thanks"}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(NEWS);
+    await t.post([t.msg(id, '謝謝！')]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).toEqual(['ai.narra.route', 'm.reaction']);
+    expect(t.sent[1].body['m.relates_to']).toMatchObject({ key: '👍' });
+  });
+
+  it('a message taken back after the answer: the answer and its 👀 are removed', async () => {
+    const t = setupRouted('今天三則 AI 新聞。', () => '{"kind":"ask","agent":"AI in 5","reason":"news"}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(NEWS);
+    await t.post([t.msg(id, '有啥新聞嗎今天')]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).toEqual(['ai.narra.route', 'm.reaction', 'm.room.message']);
+    await t.post([{ event_id: '$red', sender: ZACK, type: 'm.room.redaction', redacts: id, origin_server_ts: Date.UTC(2026, 10, 25, 12, 1), content: {} }]);
+    // $out_2 is the 👀, $out_3 the answer (see the fetch mock's event ids).
+    expect(new Set(t.redactions)).toEqual(new Set(['$out_2', '$out_3']));
+  });
+
+  it('a message taken back while the brain works: no answer is posted and the 👀 goes', async () => {
+    let tt: ReturnType<typeof setup> | undefined;
+    let id = '';
+    const t = setupRouted(async () => {
+      await tt!.post([{ event_id: '$red', sender: ZACK, type: 'm.room.redaction', redacts: id, origin_server_ts: Date.UTC(2026, 10, 25, 12, 0, 5), content: {} }]);
+      return '今天三則 AI 新聞。';
+    }, () => '{"kind":"ask","agent":"AI in 5","reason":"news"}');
+    tt = t;
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    id = idRoutedBy(NEWS);
+    await t.post([t.msg(id, '有啥新聞嗎今天')]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).not.toContain('m.room.message');
+    expect(t.redactions).toContain('$out_2');
+    expect(await t.log()).toMatch(/v2 cancelled/);
   });
 });

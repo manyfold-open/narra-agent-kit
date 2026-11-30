@@ -22,6 +22,10 @@ export type WakeReason =
   | 'proactive'
   | 'agent_hint'
   | 'relevant'
+  /** The room's router picked this agent for a new question (see room-router.ts). */
+  | 'routed'
+  /** The room's router picked another agent, or nobody. */
+  | 'routed_elsewhere'
   | 'not_text'
   | 'from_agent'
   | 'aimed_elsewhere'
@@ -51,6 +55,12 @@ export interface WakeDecision {
    * does a real ask that fits two agents. Claim only if the ask model says it is a real question or need.
    */
   askCheck?: boolean;
+  /**
+   * Set when the room's router chose this agent: what the message is ('ask', 'continuation', 'ack').
+   * The room already decided, so the brain answers rather than judging again, and the visible 👀
+   * can go up at once.
+   */
+  routed?: 'ask' | 'continuation' | 'ack';
 }
 
 export interface WakeGateOptions {
@@ -130,6 +140,8 @@ function rawClaimPriority(decision: Pick<WakeDecision, 'reason' | 'score' | 'dir
   const score = Math.min(1, Math.max(0, decision.score ?? 0));
   if (decision.direct) return 5;
   switch (decision.reason) {
+    case 'routed':
+      return 4.5;
     case 'handoff':
       return 4;
     case 'answers_your_question':

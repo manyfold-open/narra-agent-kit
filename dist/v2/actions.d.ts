@@ -25,5 +25,7 @@ export declare function chatBehaviourNote(opts: {
     proactive?: boolean;
     /** Another agent's reply to current_message pointed to this agent. */
     handoff?: boolean;
+    /** The room's router chose this agent for current_message (see room-router.ts). */
+    routed?: 'ask' | 'continuation' | 'ack';
 }): string;
 //# sourceMappingURL=actions.d.ts.map
