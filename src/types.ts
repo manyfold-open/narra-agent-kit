@@ -11,6 +11,10 @@ export type EventKind =
   | 'redaction'
   | 'voice'
   | 'compound'
+  /** A kit agent's hidden `ai.narra.profile` announcement (v2 routing). */
+  | 'profile'
+  /** A kit agent's hidden `ai.narra.route` decision for one message (v2 routing). */
+  | 'route'
   | 'other';
 
 export interface AgentCapabilities {
@@ -100,6 +104,8 @@ export interface HistoryTurn {
   replyToEventId?: string;
   answersEventId?: string;
   isBroadcast?: boolean;
+  /** This agent's own 👀 on the message it answered (removed with the answer if the message is taken back). */
+  ownEyesEventId?: string;
 }
 
 export interface ReplyTargetContext {

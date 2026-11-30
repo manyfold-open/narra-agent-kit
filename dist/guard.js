@@ -154,6 +154,26 @@ export function parseMatrixEvent(raw, defaults) {
             raw: event,
         };
     }
+    // Hidden v2 routing events: an agent's profile and a router's decision. Only agents send them.
+    if (type === 'ai.narra.profile' || type === 'ai.narra.route') {
+        if (!isNarraAgent(senderId))
+            return null;
+        return {
+            roomId,
+            ...(roomName ? { roomName: roomName.slice(0, 200) } : {}),
+            chatType,
+            eventId,
+            senderId,
+            ...(senderName ? { senderName: senderName.slice(0, 200) } : {}),
+            type,
+            kind: type === 'ai.narra.profile' ? 'profile' : 'route',
+            text: '',
+            timestampMs,
+            timeIso,
+            mentions: [],
+            raw: event,
+        };
+    }
     // Hidden agent claim (ai.narra.claim): parsed like a 👀 claim so the ledger treats both the same.
     if (type === 'ai.narra.claim') {
         const target = str(content.target);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentSpec } from '../src/index.js';
-import { createRoomSim, type SimAgentDef } from './v2-room-sim.js';
+import { createRoomSim, type SimAgentDef, type SimRouter } from './v2-room-sim.js';
 
 // Room-level promises for the chat-native pipeline, checked with several agents in one room:
 // every real ask gets exactly one answer, chatter gets none, and no agent can silently swallow
@@ -793,5 +793,85 @@ describe('v2 room: a reply that only declines is never shown and is not an answe
     await sim.run(30_000);
     expect(sim.answersTo(q)).toEqual(['EVENTS']);
     expect(sim.replyChecks).toEqual([{ agent: 'EVENTS', reply: 'EVENTS: 三個活動', helps: true }]);
+  });
+});
+
+
+// The room decides who answers (room-router.ts). The sim's router stands in for the routing model:
+// it reads meaning the way the model would, by topic, with follow-ups going to the agent the person
+// is talking with. These scenarios check the plumbing every agent must follow.
+const SIM_ROUTER: SimRouter = (newest, ctx) => {
+  if (/^(哈哈|謝謝|好喔|ok)/i.test(newest)) return ctx.talkingWith && /謝謝/.test(newest) ? { kind: 'ack', agent: ctx.talkingWith } : { kind: 'none' };
+  if (ctx.talkingWith && [...newest].length <= 5) return { kind: 'continuation', agent: ctx.talkingWith };
+  if (/吃|餐|火鍋|餓|點心/.test(newest)) return { kind: 'ask', agent: 'FOOD' };
+  if (/玩|快閃|活動|市集|逛/.test(newest)) return { kind: 'ask', agent: 'EVENTS' };
+  if (/黑客松|融資/.test(newest)) return { kind: 'ask', agent: 'DATA' };
+  return { kind: 'none' };
+};
+
+describe('room routing: one decision for the room', () => {
+  const room = () => createRoomSim([food(), events(), data()], HUMANS, { router: SIM_ROUTER });
+  /** Agents announce themselves on their first turn in a room; this first message lets them. */
+  const warmUp = async (sim: ReturnType<typeof room>) => {
+    await sim.say(ZACK, '大家好');
+    await sim.run(30_000);
+  };
+
+  it('a food ask right after talking with the events agent goes to the food agent; the events agent never calls its brain', async () => {
+    const sim = room();
+    await warmUp(sim);
+    const q1 = await sim.say(PIKA, '這週末有什麼快閃活動？');
+    await sim.run(30_000);
+    expect(sim.answersTo(q1)).toEqual(['EVENTS']);
+    const eventsBrain = sim.agent('EVENTS').brainCalls.length;
+    const q2 = await sim.say(PIKA, 'Soho 附近有什麼好吃的點心？');
+    await sim.run(30_000);
+    expect(sim.answersTo(q2)).toEqual(['FOOD']);
+    expect(sim.agent('EVENTS').brainCalls.length).toBe(eventsBrain);
+    expect(sim.eyesTakenBack()).toEqual([]);
+  });
+
+  it('a short follow-up stays with the agent the person is talking with', async () => {
+    const sim = room();
+    await warmUp(sim);
+    const q1 = await sim.say(PIKA, '有推薦的市集嗎？');
+    await sim.run(30_000);
+    expect(sim.answersTo(q1)).toEqual(['EVENTS']);
+    const q2 = await sim.say(PIKA, '推薦第二個');
+    await sim.run(30_000);
+    expect(sim.answersTo(q2)).toEqual(['EVENTS']);
+  });
+
+  it('a need no agent is for gets no answer and costs no brain call', async () => {
+    const sim = room();
+    await warmUp(sim);
+    const before = ['FOOD', 'EVENTS', 'DATA'].map((n) => sim.agent(n).brainCalls.length);
+    const q = await sim.say(PIKA, '倫敦今天天氣怎麼樣？');
+    await sim.run(30_000);
+    expect(sim.answersTo(q)).toEqual([]);
+    expect(['FOOD', 'EVENTS', 'DATA'].map((n) => sim.agent(n).brainCalls.length)).toEqual(before);
+    expect(sim.eyesTakenBack()).toEqual([]);
+  });
+
+  it('each message is routed once, by one agent, and every real ask gets exactly one answer with a 👀 that stays', async () => {
+    const sim = room();
+    await warmUp(sim);
+    const routedBefore = sim.routerCalls.length;
+    const asks = ['晚餐吃啥好？', '晚上有什麼好玩的？', '這週末倫敦有什麼 AI 黑客松？'];
+    for (const text of asks) {
+      const q = await sim.say(ZACK, text);
+      await sim.run(30_000);
+      expect(sim.answersTo(q)).toHaveLength(1);
+    }
+    expect(sim.routerCalls.length - routedBefore).toBe(asks.length);
+    expect(sim.eyesTakenBack()).toEqual([]);
+  });
+
+  it('with the routing model down, agents fall back to their own gates and still answer exactly once', async () => {
+    const sim = createRoomSim([food(), events(), data()], HUMANS);
+    await warmUp(sim);
+    const q = await sim.say(PIKA, '晚餐吃啥好？');
+    await sim.run(40_000);
+    expect(sim.answersTo(q)).toHaveLength(1);
   });
 });

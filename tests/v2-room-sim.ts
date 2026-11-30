@@ -189,7 +189,13 @@ export interface SimAgent {
   waitingBrain: boolean;
 }
 
-export function createRoomSim(defs: SimAgentDef[], humans: Array<{ id: string; name: string }>) {
+/**
+ * Stand-in for the room router's model: newest message, who the sender was just talking with (agent
+ * name), the agent names in the room -> what the message is and which agent gets it.
+ */
+export type SimRouter = (newest: string, ctx: { talkingWith?: string; agents: string[] }) => { kind: 'ask' | 'continuation' | 'ack' | 'none'; agent?: string };
+
+export function createRoomSim(defs: SimAgentDef[], humans: Array<{ id: string; name: string }>, opts: { router?: SimRouter } = {}) {
   let nowMs = START_MS;
   const timeline: SimEvent[] = [];
   let seq = 0;
@@ -201,6 +207,8 @@ export function createRoomSim(defs: SimAgentDef[], humans: Array<{ id: string; n
 
   /** Agents that answered with the general model (stand-by fallback), in order. */
   const generalCalls: string[] = [];
+  /** Routing model calls, by the agent that routed (one per routed message). */
+  const routerCalls: string[] = [];
   const replyChecks: Array<{ agent: string; reply: string; helps: boolean }> = [];
   const agents: SimAgent[] = [];
   defs.forEach((def) => {
@@ -275,6 +283,15 @@ export function createRoomSim(defs: SimAgentDef[], humans: Array<{ id: string; n
           if (input.messages) {
             const system = input.messages.find((m) => m.role === 'system')?.content ?? '';
             const user = input.messages.find((m) => m.role === 'user')?.content ?? '';
+            if (system.startsWith('You route messages in a group chat')) {
+              routerCalls.push(def.spec.name);
+              if (!opts.router) return { response: 'router unavailable' };
+              const newest = /newest_message from [^:]+: (.*)/.exec(user)?.[1] ?? '';
+              const talkingWith = /was just talking with: (.*)/.exec(user)?.[1]?.trim();
+              const agentNames = [...system.matchAll(/^- ([^:]+):/gm)].map((m) => m[1]);
+              const v = opts.router(newest.trim(), { ...(talkingWith ? { talkingWith } : {}), agents: agentNames });
+              return { response: JSON.stringify({ kind: v.kind, agent: v.agent ?? '', reason: 'sim' }) };
+            }
             if (system.startsWith(REPLY_CHECK_MARKER)) {
               // Reply check: a reply that only declines, or offers something else, does not help.
               const reply = /reply: ([\s\S]*)/.exec(user)?.[1] ?? '';
@@ -438,7 +455,16 @@ export function createRoomSim(defs: SimAgentDef[], humans: Array<{ id: string; n
       .map((e) => String(e.content.body ?? ''));
   }
 
-  return { say, run, answersTo, answerTexts, logOf, agent, timeline, advance, generalCalls, replyChecks, now: () => nowMs };
+  /** Visible 👀 an agent put up and later took back (people saw it come and go). */
+  function eyesTakenBack(): string[] {
+    const redacted = new Set(timeline.filter((e) => e.type === 'm.room.redaction').map((e) => e.redacts));
+    return timeline
+      .filter((e) => e.type === 'm.reaction' && agents.some((a) => a.id === e.sender))
+      .filter((e) => ((e.content['m.relates_to'] ?? {}) as Record<string, unknown>).key === '👀' && redacted.has(e.event_id))
+      .map((e) => agents.find((a) => a.id === e.sender)!.def.spec.name);
+  }
+
+  return { say, run, answersTo, answerTexts, logOf, agent, timeline, advance, generalCalls, replyChecks, routerCalls, eyesTakenBack, now: () => nowMs };
 }
 
 /** True when `value` holds a number Matrix canonical JSON refuses (a float, or outside +-2^53). */

@@ -2,7 +2,11 @@ import type { AgentSpec, InboundEvent, RoomContext } from '../types.js';
 import { type ReplyMode } from './ledger.js';
 /** Stop speaking once this many agent messages follow the last human one (platform rejects the 7th). */
 export declare const V2_AGENT_TAIL_CAP = 5;
-export type WakeReason = 'dm' | 'mentioned' | 'reply_to_you' | 'your_conversation' | 'answers_your_question' | 'handoff' | 'reaction_to_you' | 'proactive' | 'agent_hint' | 'relevant' | 'not_text' | 'from_agent' | 'aimed_elsewhere' | 'mode_mention' | 'mode_quiet' | 'agent_tail_cap' | 'peer_conversation' | 'topic_moved_on' | 'low_relevance' | 'low_margin' | 'budget';
+export type WakeReason = 'dm' | 'mentioned' | 'reply_to_you' | 'your_conversation' | 'answers_your_question' | 'handoff' | 'reaction_to_you' | 'proactive' | 'agent_hint' | 'relevant'
+/** The room's router picked this agent for a new question (see room-router.ts). */
+ | 'routed'
+/** The room's router picked another agent, or nobody. */
+ | 'routed_elsewhere' | 'not_text' | 'from_agent' | 'aimed_elsewhere' | 'mode_mention' | 'mode_quiet' | 'agent_tail_cap' | 'peer_conversation' | 'topic_moved_on' | 'low_relevance' | 'low_margin' | 'budget';
 export interface WakeDecision {
     wake: boolean;
     reason: WakeReason;
@@ -20,6 +24,12 @@ export interface WakeDecision {
      * does a real ask that fits two agents. Claim only if the ask model says it is a real question or need.
      */
     askCheck?: boolean;
+    /**
+     * Set when the room's router chose this agent: what the message is ('ask', 'continuation', 'ack').
+     * The room already decided, so the brain answers rather than judging again, and the visible 👀
+     * can go up at once.
+     */
+    routed?: 'ask' | 'continuation' | 'ack';
 }
 export interface WakeGateOptions {
     /** Relevance needed to wake on an unaddressed group message (0..1). */

@@ -95,6 +95,14 @@ export interface NarraGatewayConfig<TEnv extends NarraGatewayEnv = NarraGatewayE
     a2aFailureReply?: (lang: LangCode, event: InboundEvent) => string;
     /** Chat-native (v2) pipeline settings. */
     v2?: {
+        /**
+         * Room routing for unaddressed group messages (default on): one agent, picked the same way by all,
+         * asks a small model who the message is for and posts a hidden `ai.narra.route` event that every
+         * agent follows. Off = every agent runs its own gate, as before.
+         */
+        roomRouting?: boolean;
+        /** Workers AI model the router uses (default: `AI_TRIAGE_MODEL`, else the kit's triage model). */
+        routerModel?: string;
         /** Example requests this agent is good at, in any language; sharpen relevance scoring. */
         wakeExamples?: string[];
         /** Profile text for v2 relevance instead of `spec.domainDescription` (which v1 also reads). */
@@ -199,6 +207,14 @@ export type NarraMatrixOp = {
     priorityMilli: number;
     reason: string;
     txnId?: string;
+}
+/** A hidden kit room event (`ai.narra.profile`, `ai.narra.route`): agents read it, Narra clients do not show it. */
+ | {
+    op: 'event';
+    roomId: string;
+    type: string;
+    content: Record<string, unknown>;
+    txnId?: string;
 } | {
     op: 'redact';
     roomId: string;
@@ -217,6 +233,7 @@ export type NarraMatrixOp = {
     op: 'recentMessages';
     roomId: string;
     limit?: number;
+    types?: string[];
 };
 export type NarraMatrixOpResult = {
     ok: true;
@@ -407,6 +424,19 @@ export declare class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = Nar
     private hasLivePeerRepliedAfter;
     private v2Mode;
     private v2Budget;
+    /**
+     * Announces this agent to the room once (`ai.narra.profile`: what it is for, and that it can route),
+     * and now and then reads the announcements other agents made before this one joined.
+     */
+    private ensureV2Profile;
+    /** The router's job: ask the routing model who the message is for, and tell the room. */
+    private decideRoute;
+    /**
+     * Room routing for an unaddressed group message (see room-router.ts): the room's decision for this
+     * agent, 'wait' while the router is still deciding, or undefined to fall back to this agent's own
+     * gate (routing off, too few routing agents here yet, or no decision in time).
+     */
+    private v2RoomRoute;
     private v2Gate;
     /** Ask check: true/false from the ask model, undefined when it is unavailable (fail open). */
     private v2AskCheck;

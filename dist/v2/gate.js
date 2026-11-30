@@ -39,6 +39,8 @@ function rawClaimPriority(decision) {
     if (decision.direct)
         return 5;
     switch (decision.reason) {
+        case 'routed':
+            return 4.5;
         case 'handoff':
             return 4;
         case 'answers_your_question':
