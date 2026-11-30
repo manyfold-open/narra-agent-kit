@@ -79,7 +79,15 @@ export interface RunA2ATurnResult {
     text: string;
     contextId: string | null;
     taskId: string | null;
+    /** True when the stored contextId was rejected and the turn was re-sent as a new conversation. */
+    contextReset?: boolean;
 }
+/**
+ * True when the A2A server no longer knows the contextId (or task) the caller sent: the agent
+ * behind the credential changed, or its conversation store was reset. JSON-RPC -32001 is
+ * A2A's TaskNotFoundError; some servers answer with a 404 instead.
+ */
+export declare function isStaleContextError(err: unknown): boolean;
 /**
  * Post-processes raw Manyfold A2A output: strips leaked notes, sanitizes mobile URLs,
  * converts numbered markdown lists to `• ` bullets, and enforces pure `zh-Hant` when requested.
