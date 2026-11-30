@@ -5,18 +5,31 @@
  * - `v2`: the chat-native pipeline answers.
  * `NARRA_PIPELINE_ROOMS` (comma-separated room ids) limits shadow/v2 to those rooms, so a live agent
  * can try v2 in a test room while every other room stays on v1.
+ * `NARRA_PIPELINE_DMS=on` also puts every 1:1 chat on that pipeline: DM rooms are created per person,
+ * so they can never all be listed, and a DM must follow the same rules (language, replying) as a group.
  */
 export type PipelineMode = 'v1' | 'shadow' | 'v2';
 
 export interface PipelineEnv {
   NARRA_PIPELINE?: string;
   NARRA_PIPELINE_ROOMS?: string;
+  NARRA_PIPELINE_DMS?: string;
 }
 
-export function pipelineForRoom(env: PipelineEnv | undefined | null, roomId: string | undefined): PipelineMode {
+/** True when `NARRA_PIPELINE_DMS=on` puts 1:1 chats on the shadow/v2 pipeline regardless of the room list. */
+export function dmsOnPipeline(env: PipelineEnv | undefined | null, chatType: string | undefined): boolean {
+  return chatType === 'dm' && (env?.NARRA_PIPELINE_DMS ?? '').trim().toLowerCase() === 'on';
+}
+
+export function pipelineForRoom(
+  env: PipelineEnv | undefined | null,
+  roomId: string | undefined,
+  chatType?: string,
+): PipelineMode {
   const raw = (env?.NARRA_PIPELINE ?? '').trim().toLowerCase();
   const mode: PipelineMode = raw === 'v2' || raw === 'shadow' ? raw : 'v1';
   if (mode === 'v1') return 'v1';
+  if (dmsOnPipeline(env, chatType)) return mode;
   const rooms = (env?.NARRA_PIPELINE_ROOMS ?? '')
     .split(',')
     .map((r) => r.trim())

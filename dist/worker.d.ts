@@ -3,6 +3,13 @@ import { type RecallTurnResult } from './memory.js';
 import type { AgentSpec, AgentUpdateItem, InboundEvent, LangCode, RoomContext, RoomMemberInfo, TriageDecision, TriageModel } from './types.js';
 import { type WakeGateOptions } from './v2/gate.js';
 export declare function a2aContextKey(rpcUrl: string): string;
+/**
+ * How long a v2 turn waits for its Manyfold brain. Codex brains take 13-50s (first token alone is
+ * often 20-40s), so a shorter wait aborts answers that are nearly done and re-sends them: on
+ * 2026-11-30, 6 of 9 test questions timed out at 25s and retried. It stays under CLAIM_TTL_MS so a
+ * brain that really hangs gives up its claim before other agents treat the claim as stale.
+ */
+export declare const DEFAULT_BRAIN_TIMEOUT_MS = 70000;
 export declare const NARRA_GATEWAY_STATE_SCHEMA = "\nCREATE TABLE IF NOT EXISTS narra_gateway_state (\n  agent_id TEXT PRIMARY KEY,\n  last_broadcast_iso TEXT NOT NULL,\n  updated_at TEXT NOT NULL\n);\n";
 export interface NarraGatewayEnv {
     DB?: D1Database;
@@ -43,6 +50,8 @@ export interface NarraGatewayEnv {
     NARRA_PIPELINE?: string;
     /** Comma-separated room ids that `shadow`/`v2` apply to; empty = every room. */
     NARRA_PIPELINE_ROOMS?: string;
+    /** `on`: every 1:1 chat uses the `shadow`/`v2` pipeline too, listed or not. */
+    NARRA_PIPELINE_DMS?: string;
     /** v2: default reply mode for rooms that never chose one (`ambient` | `mention` | `quiet`). */
     NARRA_V2_DEFAULT_MODE?: string;
     /** v2: relevance (0..1) needed to wake on an unaddressed group message. */
@@ -141,7 +150,7 @@ export interface NarraGatewayConfig<TEnv extends NarraGatewayEnv = NarraGatewayE
          */
         proactive?: (env: TEnv, nowMs: number) => Promise<V2ProactiveItem[]> | V2ProactiveItem[];
         gate?: Partial<WakeGateOptions>;
-        /** Timeout for the Manyfold brain call (default 25s). */
+        /** Timeout for the Manyfold brain call (default DEFAULT_BRAIN_TIMEOUT_MS). */
         brainTimeoutMs?: number;
         /**
          * Deterministic safety replies that must not depend on the brain (e.g. crisis resources).
@@ -289,8 +298,11 @@ export declare function createDefaultTriageModel(env: NarraGatewayEnv): TriageMo
  * talking to each other: rank by hash of (event, agent). Returns this agent's rank.
  */
 export declare function groupFallbackRank(eventId: string, selfMatrixId: string, members: RoomMemberInfo[]): number;
-/** True when this room is outside NARRA_PIPELINE_ROOMS and NARRA_PIPELINE_ONLY_LISTED=on. */
-export declare function isUnlistedRoomIgnored(env: NarraGatewayEnv | undefined | null, roomId: string): boolean;
+/**
+ * True when this room is outside NARRA_PIPELINE_ROOMS and NARRA_PIPELINE_ONLY_LISTED=on. A 1:1 chat
+ * counts as listed when NARRA_PIPELINE_DMS=on.
+ */
+export declare function isUnlistedRoomIgnored(env: NarraGatewayEnv | undefined | null, roomId: string, chatType?: string): boolean;
 /** Room posting manners for scheduled posts: on for shadow/v2 rooms, or everywhere with NARRA_ROOM_POSTING_RULES=on. */
 export declare function roomPostingRulesFor(env: NarraGatewayEnv | undefined | null, roomId: string): RoomPostingRules | undefined;
 /**

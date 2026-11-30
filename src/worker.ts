@@ -119,7 +119,7 @@ import {
   routerFor,
   type RouteDecision,
 } from './v2/room-router.js';
-import { pipelineForRoom } from './v2/pipeline.js';
+import { dmsOnPipeline, pipelineForRoom } from './v2/pipeline.js';
 import { continuousStreamText, newStreamContinuity, shouldFlushStream, streamableText } from './v2/stream.js';
 import { languageName, matchScript, replyLanguageFor } from './v2/language.js';
 import { scoreRelevance, type RelevanceResult } from './v2/relevance.js';
@@ -157,6 +157,13 @@ const ROOM_META_REFRESH_MS = 5 * 60_000;
 const TYPING_REFRESH_MS = 20_000;
 const MAX_TURN_AGE_MS = 30 * 60_000;
 const MAX_POST_ATTEMPTS = 3;
+/**
+ * How long a v2 turn waits for its Manyfold brain. Codex brains take 13-50s (first token alone is
+ * often 20-40s), so a shorter wait aborts answers that are nearly done and re-sends them: on
+ * 2026-11-30, 6 of 9 test questions timed out at 25s and retried. It stays under CLAIM_TTL_MS so a
+ * brain that really hangs gives up its claim before other agents treat the claim as stale.
+ */
+export const DEFAULT_BRAIN_TIMEOUT_MS = 70_000;
 const MAX_QUEUE_SIZE = 200;
 const MAX_HANDLED_IDS = 300;
 const MAX_REDACTED_IDS = 300;
@@ -214,6 +221,8 @@ export interface NarraGatewayEnv {
   NARRA_PIPELINE?: string;
   /** Comma-separated room ids that `shadow`/`v2` apply to; empty = every room. */
   NARRA_PIPELINE_ROOMS?: string;
+  /** `on`: every 1:1 chat uses the `shadow`/`v2` pipeline too, listed or not. */
+  NARRA_PIPELINE_DMS?: string;
   /** v2: default reply mode for rooms that never chose one (`ambient` | `mention` | `quiet`). */
   NARRA_V2_DEFAULT_MODE?: string;
   /** v2: relevance (0..1) needed to wake on an unaddressed group message. */
@@ -325,7 +334,7 @@ export interface NarraGatewayConfig<TEnv extends NarraGatewayEnv = NarraGatewayE
      */
     proactive?: (env: TEnv, nowMs: number) => Promise<V2ProactiveItem[]> | V2ProactiveItem[];
     gate?: Partial<WakeGateOptions>;
-    /** Timeout for the Manyfold brain call (default 25s). */
+    /** Timeout for the Manyfold brain call (default DEFAULT_BRAIN_TIMEOUT_MS). */
     brainTimeoutMs?: number;
     /**
      * Deterministic safety replies that must not depend on the brain (e.g. crisis resources).
@@ -669,9 +678,17 @@ async function ensureGatewaySchemas(db: D1Database): Promise<void> {
   await pending;
 }
 
-/** True when this room is outside NARRA_PIPELINE_ROOMS and NARRA_PIPELINE_ONLY_LISTED=on. */
-export function isUnlistedRoomIgnored(env: NarraGatewayEnv | undefined | null, roomId: string): boolean {
+/**
+ * True when this room is outside NARRA_PIPELINE_ROOMS and NARRA_PIPELINE_ONLY_LISTED=on. A 1:1 chat
+ * counts as listed when NARRA_PIPELINE_DMS=on.
+ */
+export function isUnlistedRoomIgnored(
+  env: NarraGatewayEnv | undefined | null,
+  roomId: string,
+  chatType?: string,
+): boolean {
   if ((env?.NARRA_PIPELINE_ONLY_LISTED ?? '').trim().toLowerCase() !== 'on') return false;
+  if (dmsOnPipeline(env, chatType)) return false;
   const rooms = (env?.NARRA_PIPELINE_ROOMS ?? '').split(',').map((r) => r.trim()).filter(Boolean);
   return !rooms.includes(roomId);
 }
@@ -3619,7 +3636,7 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
           envelope,
           eventId: turn.event.eventId,
           ...(storedContextId ? { contextId: storedContextId } : {}),
-          timeoutMs: cfg.v2?.brainTimeoutMs ?? 25_000,
+          timeoutMs: cfg.v2?.brainTimeoutMs ?? DEFAULT_BRAIN_TIMEOUT_MS,
           fetchImpl: cfg.fetchImpl,
           onText,
         });
@@ -4006,8 +4023,8 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
 
       const effectiveSpec = await this.getEffectiveSpec();
       const memoryStore = await this.getMemoryStore();
-      const pipeline = pipelineForRoom(this.env, nextTurn.event.roomId);
-      if (isUnlistedRoomIgnored(this.env, nextTurn.event.roomId)) {
+      const pipeline = pipelineForRoom(this.env, nextTurn.event.roomId, nextTurn.event.chatType);
+      if (isUnlistedRoomIgnored(this.env, nextTurn.event.roomId, nextTurn.event.chatType)) {
         await this.removePendingTurn(nextTurn.event.eventId);
         continue;
       }

@@ -26,6 +26,9 @@ import {
   matchScript,
   toZhHans,
   pipelineForRoom,
+  isUnlistedRoomIgnored,
+  DEFAULT_BRAIN_TIMEOUT_MS,
+  CLAIM_TTL_MS,
   routerFor,
   roomPostingBlock,
   runSchemaStatements,
@@ -360,6 +363,26 @@ describe('room posting manners and pipeline switch', () => {
     expect(pipelineForRoom({ NARRA_PIPELINE: 'v2' }, '!a')).toBe('v2');
     expect(pipelineForRoom({ NARRA_PIPELINE: 'v2', NARRA_PIPELINE_ROOMS: '!test' }, '!a')).toBe('v1');
     expect(pipelineForRoom({ NARRA_PIPELINE: 'shadow', NARRA_PIPELINE_ROOMS: '!test, !b' }, '!b')).toBe('shadow');
+  });
+
+  it('puts every 1:1 chat on v2 when NARRA_PIPELINE_DMS=on, so a DM follows the group rules', () => {
+    const env = { NARRA_PIPELINE: 'v2', NARRA_PIPELINE_ROOMS: '!test', NARRA_PIPELINE_ONLY_LISTED: 'on' };
+    // Off by default: an unlisted DM stays where it was.
+    expect(pipelineForRoom(env, '!dm', 'dm')).toBe('v1');
+    expect(isUnlistedRoomIgnored(env, '!dm', 'dm')).toBe(true);
+    const dms = { ...env, NARRA_PIPELINE_DMS: 'on' };
+    expect(pipelineForRoom(dms, '!dm', 'dm')).toBe('v2');
+    expect(isUnlistedRoomIgnored(dms, '!dm', 'dm')).toBe(false);
+    // Unlisted groups are untouched, and v1 everywhere stays v1.
+    expect(pipelineForRoom(dms, '!group', 'group')).toBe('v1');
+    expect(isUnlistedRoomIgnored(dms, '!group', 'group')).toBe(true);
+    expect(pipelineForRoom({ NARRA_PIPELINE_DMS: 'on' }, '!dm', 'dm')).toBe('v1');
+  });
+
+  it('waits long enough for a Codex brain, and gives up before its claim goes stale', () => {
+    // Codex brains took up to ~50s on 2026-11-30; a 25s wait aborted and re-sent 6 of 9 answers.
+    expect(DEFAULT_BRAIN_TIMEOUT_MS).toBeGreaterThanOrEqual(60_000);
+    expect(DEFAULT_BRAIN_TIMEOUT_MS).toBeLessThan(CLAIM_TTL_MS);
   });
 
   it('counts daily usage per agent in D1', async () => {
