@@ -867,6 +867,31 @@ describe('room routing: one decision for the room', () => {
     expect(sim.eyesTakenBack()).toEqual([]);
   });
 
+  it('a brain that fails once and then answers: the routed agent keeps its 👀 through the retry', async () => {
+    let calls = 0;
+    const flaky = food({ brain: () => (++calls === 1 ? { fail: true } : 'FOOD: 兩家推薦') });
+    const sim = createRoomSim([flaky, events(), data()], HUMANS, { router: SIM_ROUTER });
+    await warmUp(sim);
+    const q = await sim.say(PIKA, '晚餐吃啥好？');
+    await sim.run(120_000);
+    expect(sim.answersTo(q)).toEqual(['FOOD']);
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(sim.eyesTakenBack()).toEqual([]);
+  });
+
+  it('an @mentioned agent whose brain fails once keeps its 👀 through the retry', async () => {
+    let calls = 0;
+    const flaky = events({ brain: () => (++calls === 1 ? { fail: true } : 'EVENTS: 三個活動') });
+    const sim = createRoomSim([food(), flaky, data()], HUMANS, { router: SIM_ROUTER });
+    await warmUp(sim);
+    const q = await sim.say(PIKA, '@EVENTS 晚上有什麼好玩的？', {
+      'm.mentions': { user_ids: ['@agent-e5e70002:matrix.netmind.chat'] },
+    });
+    await sim.run(120_000);
+    expect(sim.answersTo(q)).toEqual(['EVENTS']);
+    expect(sim.eyesTakenBack()).toEqual([]);
+  });
+
   it('with the routing model down, agents fall back to their own gates and still answer exactly once', async () => {
     const sim = createRoomSim([food(), events(), data()], HUMANS);
     await warmUp(sim);
