@@ -3273,6 +3273,13 @@ export class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = NarraGatewa
     const eventIds = turn.event.coalescedEventIds ?? [turn.event.eventId];
     const route = routeFor(state.routes, eventIds, routerAgents(state.profiles ?? {}, spec.matrixId));
     if (!route) return undefined;
+    if (decision.reason === 'agent_hint') {
+      // The agent's own hint ("this short reply may be the OK my proposal waits for") knows something
+      // the router does not. It steps back only when the room hands the message to another agent as a
+      // new ask; "none" or "ack" must not cancel a confirmation (review of QA 2026-12-01 R5).
+      if (route.kind !== 'ask' || !route.to || route.to === spec.matrixId) return undefined;
+      return state.profiles?.[route.to]?.name ?? route.to;
+    }
     if (route.kind === 'none') return 'nobody';
     if (route.to === spec.matrixId) return undefined;
     return route.to ? (state.profiles?.[route.to]?.name ?? route.to) : 'nobody';

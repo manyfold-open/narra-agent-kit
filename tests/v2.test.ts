@@ -1164,6 +1164,45 @@ describe('v2 room routing (the room decides who answers an unaddressed message)'
     expect(t.sent.map((s) => s.type)).not.toContain('m.room.message');
     expect(t.sent.map((s) => s.type)).not.toContain('m.reaction');
   });
+
+  // Review of QA 2026-12-01 R5: an agent's own wake hint (Penny: a short reply while her proposal
+  // waits for its OK) must survive a route that says "none"; it steps back only for another agent's ask.
+  const hinted = (brain: () => Promise<string>, routeContent: () => Record<string, unknown>) => {
+    let tt: ReturnType<typeof setup> | undefined;
+    const t = setup(
+      async () => {
+        await tt!.post([{ event_id: '$late_route', sender: SPOTTED, type: 'ai.narra.route', origin_server_ts: Date.UTC(2026, 10, 25, 12, 0, 2), content: routeContent() }]);
+        return brain();
+      },
+      { v2: { wakeHint: () => 'wake' } } as never,
+      { AI: routingAi(() => '{}') } as never,
+    );
+    tt = t;
+    return t;
+  };
+
+  it('a hint wake keeps going when the late route says nobody (an OK for a waiting proposal)', async () => {
+    let id = '';
+    const t = hinted(async () => '已入帳 #7', () => ({ target: id, kind: 'none', reason: 'chatter' }));
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    id = idRoutedBy(SPOTTED);
+    await t.post([t.msg(id, 'OK #7')]);
+    await t.runAlarmsFor(30_000);
+    expect(await t.log()).toMatch(/wake=true agent_hint/);
+    expect(await t.log()).not.toMatch(/v2 cancelled/);
+    expect(t.sent.map((s) => s.type)).toContain('m.room.message');
+  });
+
+  it('a hint wake steps back when the late route gives the message to another agent as an ask', async () => {
+    let id = '';
+    const t = hinted(async () => '今天三則 AI 新聞。', () => ({ target: id, to: SPOTTED, kind: 'ask', reason: 'markets' }));
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    id = idRoutedBy(SPOTTED);
+    await t.post([t.msg(id, '這週末有什麼市集可以逛？')]);
+    await t.runAlarmsFor(30_000);
+    expect(await t.log()).toMatch(/v2 cancelled .*routed it to Spotted London/);
+    expect(t.sent.map((s) => s.type)).not.toContain('m.room.message');
+  });
 });
 
 // QA 2026-12-01 R4-1 G3: "@Penny @AI Tarot 今天運勢怎麼樣？" Penny put up a 👀 at once, her brain chose
