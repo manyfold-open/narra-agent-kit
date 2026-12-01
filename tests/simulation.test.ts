@@ -1924,6 +1924,8 @@ describe('narra-agent-kit simulation & unit suite', () => {
         '![alt](./media/preview.png)',
         '圖片依序附在後面。',
         '图片按顺序附在下方。',
+        'https://app.manyfold.ai/spotted-london/p/winter-by-the-river-4bc0fa 圖片依序附上。',
+        '封面圖片隨後附上',
         'Their pictures follow in the same order.',
         'Their pictures follow in that order.',
         'The photos are attached in that order.',
@@ -1939,6 +1941,9 @@ describe('narra-agent-kit simulation & unit suite', () => {
       expect(sanitized).not.toContain('The photos are attached');
       expect(sanitized).not.toContain('圖片依序附在後面');
       expect(sanitized).not.toContain('图片按顺序附在下方');
+      // QA 2026-12-01 R3-1 Q6: "圖片依序附上。" glued after a link reached the group.
+      expect(sanitized).not.toContain('附上');
+      expect(sanitized).toContain('https://app.manyfold.ai/spotted-london/p/winter-by-the-river-4bc0fa');
     });
 
     it('rejects colleague office scheduling chatter during active_session while keeping genuine opening-hours and draw follow-ups', async () => {
