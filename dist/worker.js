@@ -134,6 +134,10 @@ export function groupFallbackRank(eventId, selfMatrixId, members) {
     const ordered = [...agents].sort((a, b) => hashFraction(`${eventId}:${a}`) - hashFraction(`${eventId}:${b}`));
     return ordered.indexOf(selfMatrixId);
 }
+/** Whether a message @'s at least one other agent besides this one ("@Penny @AI Tarot ..."). */
+export function mentionsOtherAgents(event, context, selfId) {
+    return (event.mentions ?? []).some((id) => id !== selfId && (isNarraAgent(id) || context.members.some((m) => m.matrixId === id && m.isAgent)));
+}
 function defaultThinkingMessage(lang, isSummary) {
     if (isSummary) {
         if (lang === 'zh-Hant')
@@ -2423,7 +2427,7 @@ export class BaseNarraRoomCoordinator {
      * (people read it as "this agent took it"). It carries a top priority so peers treat it as a claim.
      */
     async showAnsweringEyes(turn, decision, context) {
-        if (decision.direct || context.chatType !== 'group' || turn.v2EyesEventId)
+        if ((decision.direct && !turn.v2DeferEyes) || context.chatType !== 'group' || turn.v2EyesEventId)
             return;
         const res = await this.matrixOp({
             op: 'react',
@@ -2454,6 +2458,43 @@ export class BaseNarraRoomCoordinator {
         }).catch(() => undefined);
     }
     /** A peer holding a stronger live claim on this message than this agent's own claim, if any. */
+    /**
+     * For a turn that woke on its own gate because the room's route came late (no route, not
+     * addressed): the agent the route names instead, once it arrives. The route is the room's
+     * decision, so this agent steps back (QA 2026-12-01 R4-1 G6: the route came 0.6 s after
+     * Spotted gave up waiting, and both Spotted and London Chinese Food ran their brains).
+     */
+    async routedElsewhereNow(turn, decision, spec) {
+        if (decision.direct || decision.routed || turn.v2Proactive || !spec.matrixId)
+            return undefined;
+        const state = (await this.ctx.storage.get('v2State')) ?? emptyRoomState();
+        if (!state.routes)
+            return undefined;
+        const eventIds = turn.event.coalescedEventIds ?? [turn.event.eventId];
+        const route = routeFor(state.routes, eventIds, routerAgents(state.profiles ?? {}, spec.matrixId));
+        if (!route)
+            return undefined;
+        if (route.kind === 'none')
+            return 'nobody';
+        if (route.to === spec.matrixId)
+            return undefined;
+        return route.to ? (state.profiles?.[route.to]?.name ?? route.to) : 'nobody';
+    }
+    /** Ends a turn the room routed to someone else: nothing this turn showed stays. */
+    async stepBackForRoute(turn, to, roomId) {
+        if (turn.v2EyesEventId && turn.v2EyesEventId !== turn.v2ClaimEventId) {
+            await this.matrixOp({
+                op: 'redact',
+                roomId,
+                eventId: turn.v2EyesEventId,
+                txnId: await deterministicTxnId(`recall:${turn.v2EyesEventId}`),
+                reason: 'narra:routed-elsewhere',
+            }).catch(() => undefined);
+        }
+        await this.releaseV2Claim(turn);
+        await appendDoLog(this.ctx.storage, `v2 cancelled ${turn.event.eventId}: the room routed it to ${to}`, this.nowMs(), this.env);
+        await this.removePendingTurn(turn.event.eventId);
+    }
     async outrankedNow(turn, decision, eventIds, selfId) {
         if (decision.direct || !decision.claim || !turn.v2ClaimEventId)
             return undefined;
@@ -2653,7 +2694,8 @@ export class BaseNarraRoomCoordinator {
                 // Addressed, or chosen by the room's router: a visible 👀 at once (the room already decided this
                 // agent answers, so people see at once that it was picked up). Otherwise the claim is a hidden
                 // room event until this agent actually answers, so people never see a 👀 that is taken back.
-                const eyesNow = decision.direct || decision.routed === 'ask' || decision.routed === 'continuation';
+                turn.v2DeferEyes = decision.direct && mentionsOtherAgents(turn.event, context, spec.matrixId);
+                const eyesNow = (decision.direct && !turn.v2DeferEyes) || decision.routed === 'ask' || decision.routed === 'continuation';
                 const claim = eyesNow
                     ? await this.matrixOp({
                         op: 'react',
@@ -2686,7 +2728,7 @@ export class BaseNarraRoomCoordinator {
             }
             // "typing…" is a promise to reply. Only an addressed turn (it always answers) shows it while the
             // brain works; an unaddressed one may still choose silence, and people would see it type and stop.
-            const showTyping = decision.direct || context.chatType === 'dm';
+            const showTyping = (decision.direct && !turn.v2DeferEyes) || context.chatType === 'dm';
             if (showTyping)
                 void this.matrixOp({ op: 'typing', roomId, typing: true }).catch(() => undefined);
             const typingTimer = setInterval(() => {
@@ -2746,6 +2788,10 @@ export class BaseNarraRoomCoordinator {
                             stream.suppressed = true;
                             return;
                         }
+                        if (await this.routedElsewhereNow(turn, decision, spec)) {
+                            stream.suppressed = true;
+                            return;
+                        }
                         if (checkReply) {
                             const helps = await this.v2ReplyHelps(turn.event, display, spec, true);
                             if (helps === false) {
@@ -2771,6 +2817,7 @@ export class BaseNarraRoomCoordinator {
                 })
                     .catch(() => undefined);
             };
+            const routeAbort = new AbortController();
             try {
                 const memories = memoryStore
                     ? await memoryStore.recallForTurn({ roomId, userId: turn.event.senderId, chatType: context.chatType })
@@ -2833,7 +2880,17 @@ export class BaseNarraRoomCoordinator {
                         }),
                     },
                 });
+                // A late route that names someone else stops the wait: the brain's answer would be dropped anyway.
+                const routeWatch = setInterval(() => {
+                    void this.routedElsewhereNow(turn, decision, spec)
+                        .then((to) => {
+                        if (to && !routeAbort.signal.aborted)
+                            routeAbort.abort();
+                    })
+                        .catch(() => undefined);
+                }, ROUTE_RECHECK_MS);
                 const res = await runManyfoldA2ATurnWithMeta({
+                    signal: routeAbort.signal,
                     credential: { rpcUrl: cred.url, token: cred.token, label: cred.label ?? spec.name },
                     envelope,
                     eventId: turn.event.eventId,
@@ -2841,7 +2898,7 @@ export class BaseNarraRoomCoordinator {
                     timeoutMs: cfg.v2?.brainTimeoutMs ?? DEFAULT_BRAIN_TIMEOUT_MS,
                     fetchImpl: cfg.fetchImpl,
                     onText,
-                });
+                }).finally(() => clearInterval(routeWatch));
                 await stream.chain;
                 await this.v2Budget(spec).add('brain', this.nowMs());
                 raw = res.text;
@@ -2879,6 +2936,13 @@ export class BaseNarraRoomCoordinator {
                 await appendDoLog(this.ctx.storage, `v2 cancelled ${turn.event.eventId}: the message was taken back`, nowMs, this.env);
                 await this.removePendingTurn(turn.event.eventId);
                 return;
+            }
+            if (!turn.v2StreamEventId) {
+                const elsewhere = await this.routedElsewhereNow(turn, decision, spec);
+                if (elsewhere) {
+                    await this.stepBackForRoute(turn, elsewhere, roomId);
+                    return;
+                }
             }
             if (action.kind === 'reply' &&
                 !action.mode &&
@@ -3025,12 +3089,19 @@ export class BaseNarraRoomCoordinator {
                 await this.removePendingTurn(turn.event.eventId);
                 return;
             }
+            if (!turn.v2StreamEventId) {
+                const elsewhere = await this.routedElsewhereNow(turn, decision, spec).catch(() => undefined);
+                if (elsewhere) {
+                    await this.stepBackForRoute(turn, elsewhere, roomId);
+                    return;
+                }
+            }
             if (retryable && attempts < MAX_POST_ATTEMPTS) {
                 // A hidden claim steps back while retrying: a slow or failing brain must not hold the room, and
                 // another agent may take the message meanwhile. A visible 👀 stays: it went up because this agent
                 // was @mentioned or the room chose it, so nobody else takes the message, and taking it down to
                 // put it back seconds later shows people a 👀 that comes and goes.
-                const eyesShown = decision.direct || decision.routed === 'ask' || decision.routed === 'continuation';
+                const eyesShown = (decision.direct && !turn.v2DeferEyes) || decision.routed === 'ask' || decision.routed === 'continuation';
                 if (turn.v2ClaimEventId && !turn.v2StreamEventId && !eyesShown)
                     await this.releaseV2Claim(turn, CLAIM_RETRY_REASON);
                 await this.updatePendingTurn({ ...turn, attempts, dueAtMs: failNow + 4_000 * 2 ** (attempts - 1), lastError: errMsg });

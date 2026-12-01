@@ -6,7 +6,7 @@ export declare const ROUTE_EVENT_TYPE = "ai.narra.route";
 /** Version of the routing protocol; agents only elect routers that speak the same one. */
 export declare const ROUTER_PROTOCOL = 1;
 /** How long a follower waits for the router's decision before falling back to its own gate. */
-export declare const ROUTE_WAIT_MS = 6000;
+export declare const ROUTE_WAIT_MS = 10000;
 /** How often a follower looks again while it waits. */
 export declare const ROUTE_RECHECK_MS = 400;
 /** Routes older than this are dropped from room state. */
