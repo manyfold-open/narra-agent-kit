@@ -74,6 +74,8 @@ export interface RunA2AOptions {
     onProgress?: (progressText: string) => void;
     /** Optional callback with the answer text received so far, each time it grows (streaming replies). */
     onText?: (textSoFar: string) => void;
+    /** Stops waiting for the answer (the caller no longer needs it). Throws an A2AError that is not retryable. */
+    signal?: AbortSignal;
 }
 export interface RunA2ATurnResult {
     text: string;

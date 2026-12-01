@@ -892,6 +892,18 @@ describe('room routing: one decision for the room', () => {
     expect(sim.eyesTakenBack()).toEqual([]);
   });
 
+  // QA 2026-12-01 R4-1 G3: "@Penny @AI Tarot 今天運勢怎麼樣？" Penny's 👀 went up and came down.
+  it('one message that @s two agents: the one that stays silent never shows a 👀', async () => {
+    const sim = room();
+    await warmUp(sim);
+    const q = await sim.say(PIKA, '@FOOD @EVENTS 晚上有什麼好玩的？', {
+      'm.mentions': { user_ids: ['@agent-f00d0001:matrix.netmind.chat', '@agent-e5e70002:matrix.netmind.chat'] },
+    });
+    await sim.run(60_000);
+    expect(sim.answersTo(q)).toEqual(['EVENTS']);
+    expect(sim.eyesTakenBack()).toEqual([]);
+  });
+
   it('with the routing model down, agents fall back to their own gates and still answer exactly once', async () => {
     const sim = createRoomSim([food(), events(), data()], HUMANS);
     await warmUp(sim);

@@ -1130,6 +1130,71 @@ describe('v2 room routing (the room decides who answers an unaddressed message)'
     expect(t.redactions).toContain('$out_2');
     expect(await t.log()).toMatch(/v2 cancelled/);
   });
+
+  // QA 2026-12-01 R4-1 G6: the router took 9 s, Spotted gave up waiting at 6 s and answered on its own
+  // gate, and the route that named London Chinese Food 0.6 s later was only stored. Both brains ran.
+  it('waits up to 10 s for the router before falling back', async () => {
+    const t = setupRouted('今天三則 AI 新聞。', () => '{}');
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    const id = idRoutedBy(SPOTTED);
+    await t.post([t.msg(id, '有啥新聞嗎今天')]);
+    await t.runAlarmsFor(8_000);
+    expect(await t.log()).not.toMatch(/v2 route timeout/);
+    expect(t.envelopes).toHaveLength(0);
+  });
+
+  it('a route that names someone else after the fallback started: steps back, no answer, no retry', async () => {
+    let tt: ReturnType<typeof setup> | undefined;
+    let id = '';
+    const t = setupRouted(async () => {
+      await tt!.post([
+        { event_id: '$late_route', sender: SPOTTED, type: 'ai.narra.route', origin_server_ts: Date.UTC(2026, 10, 25, 12, 0, 11), content: { target: id, to: SPOTTED, kind: 'ask', reason: 'popups' } },
+      ]);
+      return '今天三則 AI 新聞。';
+    }, () => '{}');
+    tt = t;
+    await t.post([spottedProfile(Date.UTC(2026, 10, 25, 11, 59))]);
+    id = idRoutedBy(SPOTTED);
+    await t.post([t.msg(id, '有啥新聞嗎今天')]);
+    await t.runAlarmsFor(60_000);
+    const log = await t.log();
+    expect(log).toMatch(/v2 route timeout/);
+    expect(log).toMatch(/v2 cancelled .*routed it to Spotted London/);
+    expect(t.envelopes).toHaveLength(1);
+    expect(t.sent.map((s) => s.type)).not.toContain('m.room.message');
+    expect(t.sent.map((s) => s.type)).not.toContain('m.reaction');
+  });
+});
+
+// QA 2026-12-01 R4-1 G3: "@Penny @AI Tarot 今天運勢怎麼樣？" Penny put up a 👀 at once, her brain chose
+// silence (fortunes are Tarot's), and the 👀 came down: people saw it come and go.
+describe('one message that @s several agents', () => {
+  const both = { 'm.mentions': { user_ids: [NEWS, SPOTTED] } };
+
+  it('stays silent without ever showing a 👀 or typing', async () => {
+    const t = setup('[NO_REPLY]');
+    await t.post([t.msg('$multi', '@AI in 5 @Spotted London 今天運勢怎麼樣？', ZACK, both)]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).not.toContain('m.reaction');
+    expect(t.sent.map((s) => s.type)).not.toContain('m.room.message');
+  });
+
+  it('answers with the 👀 going up only when it answers', async () => {
+    const t = setup('今天三則 AI 新聞。');
+    await t.post([t.msg('$multi', '@AI in 5 @Spotted London 今天有什麼新聞和快閃？', ZACK, both)]);
+    await t.runAlarmsFor(10_000);
+    const types = t.sent.map((s) => s.type);
+    expect(types).toContain('m.room.message');
+    expect(types.indexOf('m.reaction')).toBeGreaterThanOrEqual(0);
+    expect(types.indexOf('m.reaction')).toBeLessThan(types.indexOf('m.room.message'));
+  });
+
+  it('a single @ still shows its 👀 at once', async () => {
+    const t = setup('[NO_REPLY]');
+    await t.post([t.msg('$one', '@AI in 5 在嗎', ZACK, { 'm.mentions': { user_ids: [NEWS] } })]);
+    await t.runAlarmsFor(10_000);
+    expect(t.sent.map((s) => s.type)).toContain('m.reaction');
+  });
 });
 
 // Found in the zack test live run (2026-11-30): the official agents moved to new Codex agents and

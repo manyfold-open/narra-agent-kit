@@ -381,6 +381,8 @@ export interface RunA2AOptions {
   onProgress?: (progressText: string) => void;
   /** Optional callback with the answer text received so far, each time it grows (streaming replies). */
   onText?: (textSoFar: string) => void;
+  /** Stops waiting for the answer (the caller no longer needs it). Throws an A2AError that is not retryable. */
+  signal?: AbortSignal;
 }
 
 export interface RunA2ATurnResult {
@@ -440,6 +442,9 @@ async function runA2ATurnOnce(options: RunA2AOptions, messageIdSuffix: string): 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 5 * 60_000);
   const label = credential.label ?? 'Manyfold agent';
+  const onCallerAbort = () => controller.abort();
+  if (options.signal?.aborted) controller.abort();
+  else options.signal?.addEventListener('abort', onCallerAbort, { once: true });
 
   try {
     const response = await doFetch(credential.rpcUrl, {
@@ -585,6 +590,7 @@ async function runA2ATurnOnce(options: RunA2AOptions, messageIdSuffix: string): 
     };
   } catch (err) {
     if (err instanceof A2AError) throw err;
+    if (options.signal?.aborted) throw new A2AError(`${label} A2A stopped: the answer is no longer needed.`, false);
     const isAbort =
       controller.signal.aborted ||
       (err instanceof Error && (err.name === 'AbortError' || /abort|timeout/i.test(err.message)));
@@ -595,6 +601,7 @@ async function runA2ATurnOnce(options: RunA2AOptions, messageIdSuffix: string): 
     );
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onCallerAbort);
   }
 }
 

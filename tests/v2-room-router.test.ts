@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { runManyfoldA2ATurnWithMeta } from '../src/adapters/manyfold-a2a.js';
 import {
   ROUTER_PROTOCOL,
   parseProfileEvent,
@@ -117,5 +118,27 @@ describe('room router: the routing model', () => {
     expect(await routeMessage(undefined, { text: 'x', senderName: 'p', senderId: 'p', agents, history: [] }, { model: 'm' })).toBeUndefined();
     const broken = { run: async () => ({ response: 'garbage' }) };
     expect(await routeMessage(broken, { text: 'x', senderName: 'p', senderId: 'p', agents, history: [] }, { model: 'm' })).toBeUndefined();
+  });
+});
+
+describe('A2A wait stopped by the caller (late route)', () => {
+  it('aborts the request and throws a non-retryable error', async () => {
+    const controller = new AbortController();
+    const fetchImpl = ((_url: string, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        const fail = () => reject(new DOMException('aborted', 'AbortError'));
+        if (init?.signal?.aborted) fail();
+        else init?.signal?.addEventListener('abort', fail);
+      })) as unknown as typeof fetch;
+    const run = runManyfoldA2ATurnWithMeta({
+      credential: { rpcUrl: 'https://a2a.test/rpc', token: 't', label: 'Spotted London' },
+      envelope: 'x',
+      eventId: '$e',
+      timeoutMs: 70_000,
+      fetchImpl,
+      signal: controller.signal,
+    });
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ retryable: false, message: expect.stringMatching(/no longer needed/) });
   });
 });

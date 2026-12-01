@@ -310,6 +310,8 @@ export declare function createDefaultTriageModel(env: NarraGatewayEnv): TriageMo
  * talking to each other: rank by hash of (event, agent). Returns this agent's rank.
  */
 export declare function groupFallbackRank(eventId: string, selfMatrixId: string, members: RoomMemberInfo[]): number;
+/** Whether a message @'s at least one other agent besides this one ("@Penny @AI Tarot ..."). */
+export declare function mentionsOtherAgents(event: Pick<InboundEvent, 'mentions'>, context: Pick<RoomContext, 'members'>, selfId: string | undefined): boolean;
 /**
  * True when this room is outside NARRA_PIPELINE_ROOMS and NARRA_PIPELINE_ONLY_LISTED=on. A 1:1 chat
  * counts as listed when NARRA_PIPELINE_DMS=on.
@@ -489,6 +491,15 @@ export declare class BaseNarraRoomCoordinator<TEnv extends NarraGatewayEnv = Nar
     private keepV2Claim;
     private releaseV2Claim;
     /** A peer holding a stronger live claim on this message than this agent's own claim, if any. */
+    /**
+     * For a turn that woke on its own gate because the room's route came late (no route, not
+     * addressed): the agent the route names instead, once it arrives. The route is the room's
+     * decision, so this agent steps back (QA 2026-12-01 R4-1 G6: the route came 0.6 s after
+     * Spotted gave up waiting, and both Spotted and London Chinese Food ran their brains).
+     */
+    private routedElsewhereNow;
+    /** Ends a turn the room routed to someone else: nothing this turn showed stays. */
+    private stepBackForRoute;
     private outrankedNow;
     private recordOwnReply;
     private runTurnV2;
